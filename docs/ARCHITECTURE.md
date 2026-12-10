@@ -1,6 +1,6 @@
 # rusty_agent architecture
 
-Status: draft v0.5 (2026-12-10). This is a plan, not a description of existing code.
+Status: draft v0.6 (2026-12-10). This is a plan, not a description of existing code.
 
 ## 1. Principles
 
@@ -74,7 +74,8 @@ Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
 | `models` | `Model` / `ModelProvider` traits, request types with no tool field, provider registry, shared middleware (retry, rate limit, tracing, cost, replay), adapter conformance kit (§4.1) |
 | `model-hf-local` | Runs Hugging Face Hub models locally via mistral.rs (built on candle); code-action grammar |
 | `model-openai` | Any OpenAI-style chat completions endpoint (OpenAI, vLLM, TGI, llama.cpp server, Ollama, gateways) |
-| `model-decision` | Local decision models (scope to confirm, §4.1) |
+| `decision` | Local decision models on candle directly; standalone, no framework dependencies, so it can spin out as its own library (§4.1) |
+| `decision-glue` | Thin adapter wiring `decision` into the framework (routing, guards, eval judges) |
 | `tools` | Tool *packaging*: `ToolPackage` manifest, loader, hashing, prompt rendering of signatures/docstrings. No host-side tool execution. |
 | `mcp` | Host MCP client, schema → Python module generator (code mode), MCP bridge that serves guest calls |
 | `protocol` | Host↔guest wire protocol: messages, framing, handshake, limits. No tokio. |
@@ -171,7 +172,7 @@ model. An adapter implements `generate` and error mapping, nothing else.
 |---|---|---|---|
 | Local Hugging Face | `model-hf-local` | Hub models run in-process via mistral.rs (built on candle): safetensors or GGUF, CPU / CUDA / Metal, in-situ quantization, streaming, grammar-constrained decoding | M1 |
 | OpenAI-style | `model-openai` | Any OpenAI-compatible chat completions endpoint: OpenAI, vLLM, TGI, llama.cpp server, Ollama, LM Studio, most gateways. Never sends `tools` or `functions`. | M2 |
-| Local decision models | `model-decision` | To confirm. Working reading: small local classifiers and rankers the framework uses for decisions, such as routing a step to a model, flagging prompt injection in observations, or judging eval outputs. | after M2 |
+| Local decision models | `decision` + `decision-glue` | Small local classifiers and rankers built on candle directly. Working reading of scope: routing a step to a model, flagging prompt injection in observations, judging eval outputs. | after M2 |
 
 **Local Hugging Face adapter (M1).**
 
@@ -190,6 +191,14 @@ model. An adapter implements `generate` and error mapping, nothing else.
 - One loaded model is shared across concurrent runs behind a bounded request queue.
 - Seeded decoding on a fixed device makes local runs close to reproducible and free, which suits
   evaluation-first work (§8); the replay log is still the source of truth.
+
+**Local decision models (`decision`).** Generative models go through mistral.rs; decision models
+use candle directly, because small encoder classifiers and rankers are simple there and don't need
+an LLM serving engine. The `decision` crate is deliberately standalone: it depends on candle,
+`tokenizers` and `hf-hub`, not on any rusty_agent crate, and has its own small API
+(`Classifier`, `Ranker`, model loading with the same pinning rules as above). Everything
+framework-specific lives in `decision-glue`. That keeps the option open to publish `decision` as
+its own library later without untangling it.
 
 **Adding your own provider (e.g. Bedrock).**
 
