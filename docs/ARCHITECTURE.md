@@ -1,6 +1,6 @@
 # rusty_agent architecture
 
-Status: draft v0.6 (2026-12-10). This is a plan, not a description of existing code.
+Status: draft v0.7 (2026-12-10). This is a plan, not a description of existing code.
 
 ## 1. Principles
 
@@ -59,8 +59,8 @@ add-ons (§9).
 ```
 
 The host runs the model and the loop and holds credentials. The guest runs every action. The
-channel between them carries code to run, output back, and three narrow bridges (MCP, sub-agents,
-egress HTTP). None of those is a "tool call" the model makes; each is something *code in the
+channel between them carries code to run, output back, and a few narrow bridges (MCP,
+sub-agents, decision models, egress HTTP). None of those is a "tool call" the model makes; each is something *code in the
 sandbox* does.
 
 ## 3. Workspace layout
@@ -74,7 +74,7 @@ Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
 | `models` | `Model` / `ModelProvider` traits, request types with no tool field, provider registry, shared middleware (retry, rate limit, tracing, cost, replay), adapter conformance kit (§4.1) |
 | `model-hf-local` | Runs Hugging Face Hub models locally via mistral.rs (built on candle); code-action grammar |
 | `model-openai` | Any OpenAI-style chat completions endpoint (OpenAI, vLLM, TGI, llama.cpp server, Ollama, gateways) |
-| `decision` | Local decision models on candle directly; standalone, no framework dependencies, so it can spin out as its own library (§4.1) |
+| `decision` | Decision models in the Jev decision API format: typed request/answer types, a local backend on candle, and a hosted Jev client (feature `jev`). Standalone, no framework dependencies, so it can spin out as its own library (§4.2) |
 | `decision-glue` | Thin adapter wiring `decision` into the framework (routing, guards, eval judges) |
 | `tools` | Tool *packaging*: `ToolPackage` manifest, loader, hashing, prompt rendering of signatures/docstrings. No host-side tool execution. |
 | `mcp` | Host MCP client, schema → Python module generator (code mode), MCP bridge that serves guest calls |
@@ -172,7 +172,7 @@ model. An adapter implements `generate` and error mapping, nothing else.
 |---|---|---|---|
 | Local Hugging Face | `model-hf-local` | Hub models run in-process via mistral.rs (built on candle): safetensors or GGUF, CPU / CUDA / Metal, in-situ quantization, streaming, grammar-constrained decoding | M1 |
 | OpenAI-style | `model-openai` | Any OpenAI-compatible chat completions endpoint: OpenAI, vLLM, TGI, llama.cpp server, Ollama, LM Studio, most gateways. Never sends `tools` or `functions`. | M2 |
-| Local decision models | `decision` + `decision-glue` | Small local classifiers and rankers built on candle directly. Working reading of scope: routing a step to a model, flagging prompt injection in observations, judging eval outputs. | after M2 |
+| Decision models, local and Jev | `decision` + `decision-glue` | Typed decisions (yes/no, choice, score, box) in the Jev decision API format, answered by local candle models or by hosted Jev (§4.2) | M5 |
 
 **Local Hugging Face adapter (M1).**
 
@@ -192,14 +192,6 @@ model. An adapter implements `generate` and error mapping, nothing else.
 - Seeded decoding on a fixed device makes local runs close to reproducible and free, which suits
   evaluation-first work (§8); the replay log is still the source of truth.
 
-**Local decision models (`decision`).** Generative models go through mistral.rs; decision models
-use candle directly, because small encoder classifiers and rankers are simple there and don't need
-an LLM serving engine. The `decision` crate is deliberately standalone: it depends on candle,
-`tokenizers` and `hf-hub`, not on any rusty_agent crate, and has its own small API
-(`Classifier`, `Ranker`, model loading with the same pinning rules as above). Everything
-framework-specific lives in `decision-glue`. That keeps the option open to publish `decision` as
-its own library later without untangling it.
-
 **Adding your own provider (e.g. Bedrock).**
 
 ```rust
@@ -217,6 +209,78 @@ shows the shape, and `models::conformance::run(&model)` is the test kit every ad
 user-written, is expected to pass: streaming and mid-stream cancellation, stop sequences, error
 classification, usage reporting, replay round-trip, and a wire-level check (via a recording
 transport for HTTP adapters) that no request ever carries tool definitions.
+
+### 4.2 Decision models (`decision`)
+
+Some steps need a fast, typed judgement rather than generated text: is this tool output a prompt
+injection, which model should handle this step, does this eval answer meet the rubric. Prompting
+an LLM and parsing a label out of its reply is slow and brittle. Decision models answer typed
+questions directly with calibrated probabilities.
+
+**Format: the Jev decision API.** The interface follows the request/answer format of TypeSafe's
+Jev Decisions API (served by TypeSafe and through gateways such as OpenRouter and AI/ML API),
+so local models and hosted Jev are interchangeable:
+
+```rust
+pub struct DecisionRequest {
+    pub model: String,                       // "local:<hf-ref>" or "typesafe/jev-1.14"
+    pub state: State,                        // text, structured JSON, or image assets
+    pub questions: BTreeMap<String, Question>,
+}
+
+pub enum Question {
+    Noul   { instructions: Instructions, criteria: Option<NoulCriteria> },  // yes / no
+    Choice { instructions: Instructions, criteria: BTreeMap<String, Value> }, // 1..=255 options
+    Score  { instructions: Instructions, criteria: Vec<Value> },            // 2..=10 ordered levels
+    Box    { instructions: Instructions },                                  // image region (experimental)
+}
+
+pub enum Answer {
+    Noul   { noul: f64 },                                         // P(yes)
+    Choice { choice: String, confidence: f64, probabilities: BTreeMap<String, f64> },
+    Score  { score: f64, confidence: f64, probabilities: BTreeMap<String, f64> },
+    Box    { top: f64, bottom: f64, left: f64, right: f64, confidence: f64 },
+}
+
+#[async_trait]
+pub trait DecisionModel: Send + Sync {
+    fn capabilities(&self) -> DecisionCaps;   // which question types, image input, max state size
+    async fn decide(&self, req: DecisionRequest) -> Result<DecisionResponse, DecisionError>;
+}
+```
+
+The types are ours and versioned, mirroring the Jev format rather than importing a vendor SDK, so
+we aren't coupled to one provider's client and a wire-format change is a contained update.
+
+**Backends.**
+
+- **Local (candle, directly).** Small encoder models from the Hub (for example NLI-style
+  zero-shot cross-encoders and fine-tuned classifiers) answer `noul`, `choice` and `score`
+  questions on the host, in milliseconds, with no network. Same pinning rules as the generative
+  adapter: `hf:<org>/<name>@<commit-sha>`, safetensors only. `box` needs a vision model and is
+  reported as unsupported until we add one.
+- **Hosted Jev** (feature `jev`). An HTTP client for Jev endpoints, pinned to a model version
+  (`typesafe/jev-1.14`, never the floating alias in strict mode). The API key stays on the host
+  like every other credential. Note that `jev-1.13` rejects `box`, and image input is marked
+  experimental by TypeSafe.
+- **Your own.** Any other decision service implements `DecisionModel`; the conformance kit checks
+  that probabilities sum to 1, confidence is in range, and unsupported question types are refused
+  rather than guessed.
+
+**Where the framework uses them** (`decision-glue`): an injection guard that scores MCP results,
+egress responses and fetched text before they reach the model; per-step model routing (cheap
+local model vs. a larger one); approval policies (escalate to a human when confidence is low);
+and eval scorers as a fast, calibrated alternative to an LLM judge (§8.3).
+
+**Agent code can use them too, in code mode.** A guest module `decisions` exposes
+`decide(state, questions)` and returns the typed answers as Python objects. Like MCP and
+sub-agents, the call crosses a bridge (`DecisionCall` / `DecisionResult` frames) and runs on the
+host, so neither model weights nor API keys enter the sandbox.
+
+**Spin-out.** `decision` depends only on candle, `tokenizers`, `hf-hub` and an HTTP client
+behind the `jev` feature, never on a rusty_agent crate. Framework wiring lives in
+`decision-glue`. A standalone "decision models in Rust, local or Jev" library can be published
+from it without untangling anything.
 
 ## 5. Tools: code in the sandbox (`tools`)
 
@@ -246,7 +310,7 @@ requires = ["httpx==0.28.1"]                          # vendored at pack time, n
 A small standard library ships with the guest: `final_answer`, structured printing helpers,
 and an `http` helper that goes through the egress proxy.
 
-## 6. The three bridges, and how secrets stay out
+## 6. The bridges, and how secrets stay out
 
 Code in the guest sometimes needs the outside world. It never gets a credential; it gets a
 narrow, host-mediated path instead.
@@ -331,8 +395,8 @@ Length-prefixed frames (u32, hard max e.g. 4 MiB), JSON bodies first, CBOR possi
 the version handshake. Mismatched versions fail closed.
 
 - Host → guest: `Hello`, `Install { bundles, stubs }`, `Exec { exec_id, code, timeout }`,
-  `McpResult`, `SubAgentResult`, `Cancel`, `Shutdown`.
-- Guest → host: `Ready`, `Output { stream, chunk }`, `McpCall`, `SubAgentCall`,
+  `McpResult`, `SubAgentResult`, `DecisionResult`, `Cancel`, `Shutdown`.
+- Guest → host: `Ready`, `Output { stream, chunk }`, `McpCall`, `SubAgentCall`, `DecisionCall`,
   `ExecDone { status, final_answer?, error? }`, `Heartbeat`.
 
 Egress HTTP is multiplexed separately (its own vsock port or socket), not over this channel.
@@ -586,13 +650,13 @@ milestone's "done when" includes an eval result, not just a demo.
 | M2 | `model-openai`; hardening defaults, self-explaining denials, `policy explain` / `policy suggest`, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
 | M3 | `mcp` code mode, `egress` proxy with credential injection; fixture mode for both bridges, side-effect checks, `eval add --from-run` | Model code calls a real MCP server and a keyed HTTP API with no secret in the guest; the same agent is evaluated hermetically against fixtures |
 | M4 | `sandbox-gvisor`, `sandbox-firecracker` with snapshot warm pool | Conformance passes on both; reference suite scores match Docker within noise |
-| M5 | Sub-agents, approval hooks, adversarial eval pack, scheduled live-full runs | Adversarial pack passes on all backends; baselines updated through the eval diff workflow |
+| M5 | Sub-agents, approval hooks, `decision` (local candle + hosted Jev) with injection guard and `decisions` guest module, adversarial eval pack, scheduled live-full runs | Adversarial pack passes on all backends; baselines updated through the eval diff workflow |
 
 ## 12. Open questions
 
-1. **Model scope.** Confirm what "local decision models" covers (§4.1 has a working reading),
-   and what the fourth model type Scott listed ("jev") refers to. Also which Hub model is the M1
-   reference, ideally picked by running the reference eval suite on a few candidates.
+1. **Reference models.** Which Hub model is the M1 generative reference, and which local
+   encoders back the first decision questions; ideally both picked by running the reference eval
+   suite on a few candidates.
 2. **Default guest image.** Python version and which packages ship by default (numpy, pandas?).
 3. **Host platforms.** Confirm macOS is dev-only (Docker backend); Firecracker needs Linux + KVM.
 4. **Session reuse.** One sandbox per run, or long-lived sessions shared across runs (a chat)?
@@ -612,4 +676,6 @@ milestone's "done when" includes an eval result, not just a demo.
 - AWS bulletin 2026-003 (CVE-2026-1386): https://aws.amazon.com/security/security-bulletins/2026-003-AWS
 - bollard: https://docs.rs/crate/bollard/0.21.1
 - mistral.rs (Rust SDK, built on candle): https://docs.rs/crate/mistralrs/0.8.1
+- Jev Decisions API reference (AI/ML API): https://docs.aimlapi.com/api-references/decision-models/typesafe/jev
+- Jev on OpenRouter: https://openrouter.ai/docs/guides/community/jev
 - gVisor: https://gvisor.dev
