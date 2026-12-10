@@ -1,0 +1,20 @@
+[package]
+name = "rusty-agent-core"
+description = "Agent loop and shared types for rusty_agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusty-agent-models.workspace = true
+rusty-agent-sandbox.workspace = true
+rusty-agent-tools.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
