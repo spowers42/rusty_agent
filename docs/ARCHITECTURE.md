@@ -1,6 +1,6 @@
 # rusty_agent architecture
 
-Status: draft v0.3 (2026-12-10). This is a plan, not a description of existing code.
+Status: draft v0.4 (2026-12-10). This is a plan, not a description of existing code.
 
 ## 1. Principles
 
@@ -26,8 +26,10 @@ These rules are not configurable:
 5. **No secrets in the guest.** Credentials stay on the host. Code in the sandbox reaches
    credentialed services only through host-mediated channels that inject credentials on the way
    out (§6).
-6. **Default deny.** No network, no host mounts, read-only rootfs, minimal resources, unless a
-   policy grants more.
+6. **Default deny, simple to grant.** No network, no host mounts, read-only rootfs, minimal
+   resources, unless something grants more. Grants are stated as what the agent needs ("reach
+   this API", "read this folder", "1 GiB of memory"), never as sandbox knobs, and most are
+   derived automatically from the tools an agent loads (§7.1).
 7. **Evaluation first.** An agent's behaviour is defined by its evals, the way a library's is
    defined by its tests. Eval cases are written before or alongside prompts and tools, and every
    change to a prompt, tool, model or policy is judged by an eval diff, not by eyeballing a few
@@ -73,7 +75,7 @@ Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
 | `tools` | Tool *packaging*: `ToolPackage` manifest, loader, hashing, prompt rendering of signatures/docstrings. No host-side tool execution. |
 | `mcp` | Host MCP client, schema → Python module generator (code mode), MCP bridge that serves guest calls |
 | `protocol` | Host↔guest wire protocol: messages, framing, handshake, limits. No tokio. |
-| `sandbox` | `SandboxProvider` / `Session` traits, `SandboxPolicy`, warm pool, reaper, conformance suite |
+| `sandbox` | `SandboxProvider` / `Session` traits, grant resolver and `SandboxPolicy` (§7.1), warm pool, reaper, conformance suite |
 | `sandbox-docker` | Docker and rootless Podman via the Docker-compatible API (`bollard`); selectable OCI runtime (`runc`, `runsc`, `kata`) |
 | `sandbox-gvisor` | Daemonless gVisor: drives `runsc` with a generated OCI bundle |
 | `sandbox-firecracker` | Firecracker + jailer, vsock transport, snapshot/restore warm pool |
@@ -82,7 +84,7 @@ Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
 | `observe` | `tracing` setup, OpenTelemetry export, redaction, metrics, replay-log writer/reader |
 | `eval` | Case format, fixture mode for every bridge, runners, scorers, trajectory assertions, trial statistics, reports, baseline diff (§8) |
 | `testkit` | Fake model, fake sandbox (test-only feature), fixtures |
-| `cli` | `rusty-agent run / replay / eval / tools pack / sandbox doctor / sandbox gc` |
+| `cli` | `rusty-agent run / replay / eval / tools pack / policy explain / policy suggest / sandbox doctor / sandbox gc` |
 | `rusty-agent` | Facade crate with feature flags per backend and model |
 
 Guest images live in `images/`, built reproducibly and pinned by digest. Workspace rules:
@@ -118,7 +120,7 @@ let agent = Agent::builder()
     .sub_agent("researcher", researcher_agent)           // exposed as `agents.researcher(...)`
     .egress(Egress::allow("api.search.example").inject_header("Authorization", search_key))
     .sandbox(FirecrackerProvider::new(fc_config)?)
-    .policy(SandboxPolicy::default())
+    .grant(Grant::memory("1GiB"))                       // needs, not knobs (§7.1)
     .budget(Budget { max_steps: 20, max_tokens: 200_000, wall_clock: 10.min(), max_cost_usd: Some(2.0) })
     .replay_log(ReplayLog::dir("runs/"))
     .build()?;
@@ -260,7 +262,74 @@ panics on bad input.
 | Transport | shim stdio | shim stdio | vsock |
 | Notes | Can select `runsc`/`kata` as runtime | Daemonless | Linux + KVM only; pin ≥ v1.14.1 / v1.13.2 (CVE-2026-1386, jailer symlink overwrite) |
 
-### Default-deny policy
+### 7.1 Configuration: say what the agent needs, not how to sandbox it
+
+Default deny only works if granting the right things is easy. Nobody using rusty_agent should
+have to know what `cap_drop`, a jailer cgroup or a `runsc` flag is. Configuration has three
+layers, and users only ever touch the first:
+
+```
+ needs (agent.toml + tool manifests)  ──resolve──►  SandboxPolicy (explicit, locked)  ──compile──►  backend settings
+   "reach api.search.example"                          egress: [api.search.example]                     Docker / gVisor / Firecracker
+   "read ./data"                                       mounts: [data → /data, ro]                       knobs from the table below
+   "1 GiB, 2 min per step"                             memory: 1GiB, exec_timeout: 120s
+```
+
+**Needs come mostly from what's loaded.** A tool package's manifest already declares its
+egress domains, Python dependencies, and optionally memory or scratch space (§5). MCP servers
+and sub-agents need nothing inside the guest because they run behind bridges. So for a typical
+agent the policy is simply "the union of what my tools declare", with no sandbox section at all.
+
+**What a user writes, when they write anything:**
+
+```toml
+# agent.toml
+[sandbox]
+profile = "strict"          # strict (default) | dev. No profile turns isolation off.
+isolation = "auto"          # auto = strongest available: microvm > gvisor > container
+min_isolation = "gvisor"    # optional floor; refuse to run below it
+
+[grants]                    # additions beyond what tools declare
+network = ["api.internal.example"]
+files   = { "./data" = "read", "./out" = "write" }
+memory  = "1GiB"
+exec_timeout = "2m"
+```
+
+Profiles only change limits and ergonomics (timeouts, output caps, verbose deny messages), never
+the defaults that matter for safety: `dev` still has no network, no secrets and no host mounts
+unless granted.
+
+**Resolved policy is locked and reviewable.** Resolution writes `sandbox.lock` next to
+`agent.toml`: the full, explicit `SandboxPolicy` with each grant annotated by where it came from
+(`network: api.search.example  # from tools/web@0.3.0`). It's checked in like `Cargo.lock`, so
+any widening of what the agent can do shows up as a diff in review, and in strict mode a run
+refuses to start if the resolved policy no longer matches the lock until someone accepts it
+(`rusty-agent policy lock`). A policy change also counts as a change that needs an eval diff
+(§8.7).
+
+**Denials explain themselves.** When code hits a deny (a blocked domain, a write to a read-only
+path, the memory limit), the observation names the missing grant and the line that would add it.
+The model sees a short form; the developer sees the full form in the trace. Two CLI commands
+close the loop:
+
+- `rusty-agent policy explain` prints the effective policy, where each grant came from, and how
+  it maps onto the chosen backend.
+- `rusty-agent policy suggest --from-run <id>` reads the denials in a run's replay log and
+  proposes the smallest set of grants that would have allowed it, for a human to accept or not.
+
+**Escape hatch, made loud.** Raw backend settings exist for the rare case that needs them, under
+`[sandbox.backend.docker]` etc. They can only *narrow* the resolved policy by default; anything
+that widens it requires `allow_unsafe_overrides = true`, is flagged in `sandbox.lock`, logged at
+startup, and fails `min_isolation` checks.
+
+File grants are mapped per backend: bind mounts for containers and gVisor, an attached drive or
+copy-in/copy-out for Firecracker. The user never chooses which.
+
+The same layers exist in Rust: `Grant` values on the builder feed the same resolver, and
+`SandboxPolicy` is the resolved, explicit form passed to backends.
+
+### 7.2 Default-deny policy
 
 | Control | Default | Docker/Podman | gVisor | Firecracker |
 |---|---|---|---|---|
@@ -297,7 +366,8 @@ normal inner loop of building an agent, the way `cargo test` is for a library.
 
 ```
 my-agent/
-  agent.toml            # model, prompt, tool packages, MCP servers, policy, budgets
+  agent.toml            # model, prompt, tool packages, MCP servers, needs, budgets
+  sandbox.lock          # resolved sandbox policy (§7.1)
   tools/                # tool packages (Python, run in the sandbox)
   evals/
     cases/*.jsonl       # task + environment + checks
@@ -404,7 +474,8 @@ exec results back in order, re-runs the loop deterministically with no model, sa
 and flags the first divergence by hashing the prompt it would send. Used for debugging, bug
 reports and offline CI.
 
-**Configuration.** Typed builders; the CLI loads the same structures from TOML. Secrets come from
+**Configuration.** Typed builders; the CLI loads the same structures from `agent.toml`, with
+sandbox needs resolved and locked as in §7.1. Secrets come from
 env or a `SecretProvider` trait, never from config files.
 
 ## 10. Testing strategy
@@ -424,8 +495,8 @@ milestone's "done when" includes an eval result, not just a demo.
 | | Scope | Done when |
 |---|---|---|
 | M0 | Workspace skeleton, `protocol`, `testkit`, CI; eval case format and `evals/` layout defined | A fake run completes end-to-end and is scored by a stub eval in tests |
-| M1 | `core` loop with code extraction, one model adapter, `guest` shim + Python image, `tools` packaging, `sandbox-docker`; `eval` v1: outcome scorers, N trials, pass rate report; first reference agents with cases | `rusty-agent eval` reports a pass rate for the reference suite running in Docker |
-| M2 | Hardening defaults, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
+| M1 | `core` loop with code extraction, one model adapter, `guest` shim + Python image, `tools` packaging, `sandbox-docker`, grant resolver + `sandbox.lock`; `eval` v1: outcome scorers, N trials, pass rate report; first reference agents with cases | `rusty-agent eval` reports a pass rate for the reference suite running in Docker |
+| M2 | Hardening defaults, self-explaining denials, `policy explain` / `policy suggest`, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
 | M3 | `mcp` code mode, `egress` proxy with credential injection; fixture mode for both bridges, side-effect checks, `eval add --from-run` | Model code calls a real MCP server and a keyed HTTP API with no secret in the guest; the same agent is evaluated hermetically against fixtures |
 | M4 | `sandbox-gvisor`, `sandbox-firecracker` with snapshot warm pool | Conformance passes on both; reference suite scores match Docker within noise |
 | M5 | Sub-agents, approval hooks, adversarial eval pack, scheduled live-full runs | Adversarial pack passes on all backends; baselines updated through the eval diff workflow |
