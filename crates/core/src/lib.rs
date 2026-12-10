@@ -1,6 +1,11 @@
 //! Core of `rusty_agent`: agent configuration and the error type that ties
 //! models, tools and sandboxes together.
 //!
+//! `rusty_agent` is a code-writing agent only. Each step, the model writes
+//! code; the code runs in a sandbox, where tools (and MCP servers, in code
+//! mode) are importable functions. There is no structured tool-calling mode
+//! and no fallback to one.
+//!
 //! The agent loop itself lands in a follow-up; this crate fixes the shared
 //! vocabulary first.
 
@@ -36,7 +41,7 @@ pub enum AgentError {
     /// The model call failed.
     #[error(transparent)]
     Model(#[from] rusty_agent_models::ModelError),
-    /// A tool call failed in a way the agent cannot recover from.
+    /// A tool definition is invalid.
     #[error(transparent)]
     Tool(#[from] rusty_agent_tools::ToolError),
     /// The sandbox failed (not the workload inside it).

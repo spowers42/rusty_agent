@@ -1,6 +1,6 @@
 [package]
 name = "rusty-agent-tools"
-description = "Tool trait, tool specs and registry for rusty_agent."
+description = "Tool definitions for rusty_agent: functions shipped as code into the sandbox."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-async-trait.workspace = true
+rusty-agent-sandbox.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true
 
 [lints]
 workspace = true
