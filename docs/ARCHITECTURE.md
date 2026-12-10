@@ -1,6 +1,6 @@
 # rusty_agent architecture
 
-Status: draft v0.4 (2026-12-10). This is a plan, not a description of existing code.
+Status: draft v0.5 (2026-12-10). This is a plan, not a description of existing code.
 
 ## 1. Principles
 
@@ -44,7 +44,7 @@ add-ons (§9).
                    HOST (trusted)                                    GUEST (untrusted)
  ┌────────────────────────────────────────────────┐    ┌────────────────────────────────────────┐
  │ Agent loop                                     │    │ ra-guest shim (static Rust, entrypoint)│
- │  ├─ Model adapter ──► LLM API (keys on host)   │    │  └─ Python REPL (state kept per run)   │
+ │  ├─ Model adapter ──► local model / LLM API    │    │  └─ Python REPL (state kept per run)   │
  │  │    text in, text out. No tool-use API.      │    │       model code ─┬─► tools/*  (sandbox │
  │  ├─ Code extractor (code block or error)       │    │                   │     code, run here) │
  │  ├─ Budgets, retries, cancel, tracing          │    │                   ├─► mcp/<server>/*    │
@@ -71,7 +71,10 @@ Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
 | Crate | Purpose |
 |---|---|
 | `core` | Agent loop, step types, memory, prompts, code extraction, budgets, `Agent` builder |
-| `models` | `Model` trait (messages in, text out, streaming), retry policy; adapters behind features. Adapters never send tool definitions. |
+| `models` | `Model` / `ModelProvider` traits, request types with no tool field, provider registry, shared middleware (retry, rate limit, tracing, cost, replay), adapter conformance kit (§4.1) |
+| `model-hf-local` | Runs Hugging Face Hub models locally via mistral.rs (built on candle); code-action grammar |
+| `model-openai` | Any OpenAI-style chat completions endpoint (OpenAI, vLLM, TGI, llama.cpp server, Ollama, gateways) |
+| `model-decision` | Local decision models (scope to confirm, §4.1) |
 | `tools` | Tool *packaging*: `ToolPackage` manifest, loader, hashing, prompt rendering of signatures/docstrings. No host-side tool execution. |
 | `mcp` | Host MCP client, schema → Python module generator (code mode), MCP bridge that serves guest calls |
 | `protocol` | Host↔guest wire protocol: messages, framing, handshake, limits. No tokio. |
@@ -114,7 +117,7 @@ Variables persist across steps within a run, as in smolagents.
 
 ```rust
 let agent = Agent::builder()
-    .model(AnthropicModel::from_env()?)                  // key stays on the host
+    .model(HfLocal::new("hf:org/code-model@<commit-sha>").device(Device::Cuda(0)))
     .tools(ToolPackage::from_dir("tools/web")?)          // Python, runs in the sandbox
     .mcp(McpServer::stdio("github-mcp").credentials(gh_token)) // exposed as `mcp.github`
     .sub_agent("researcher", researcher_agent)           // exposed as `agents.researcher(...)`
@@ -130,6 +133,81 @@ let outcome = agent.run("...", CancellationToken::new()).await?;
 
 Guest language: Python, because models write it best and smolagents prompts assume it. The
 protocol does not depend on it, so a Deno/TypeScript guest can come later.
+
+### 4.1 Models (`models` and adapter crates)
+
+The framework ships a small `Model` interface, a few built-in adapters, and everything needed for
+users to add their own (Bedrock, an internal gateway, a custom runtime) without forking.
+
+```rust
+#[async_trait]
+pub trait Model: Send + Sync {
+    fn info(&self) -> &ModelInfo;   // id, pinned revision, context window, capabilities, pricing
+    async fn generate(&self, req: GenerateRequest, ct: CancellationToken)
+        -> Result<TextStream, ModelError>;
+    fn count_tokens(&self, messages: &[Message]) -> Option<usize> { None }
+}
+
+pub struct GenerateRequest {
+    pub messages: Vec<Message>,                // system / user / assistant, text only
+    pub sampling: Sampling,                    // temperature, top_p, max_tokens, seed
+    pub stop: Vec<String>,                     // e.g. the end-of-code marker
+    pub constraint: Option<OutputConstraint>,  // e.g. the code-action grammar, where supported
+}
+```
+
+**The code-only rule is enforced by the type.** `GenerateRequest` has no tools field, so no
+adapter can send tool definitions; nobody has to remember not to.
+
+**Adapters only make the call.** `ModelError` classifies failures (rate limited with
+`retry_after`, overloaded, timeout, transient, context overflow, auth, invalid, content filter).
+Shared middleware wraps any `Model` with retries (§9), rate limiting, tracing spans using the
+GenAI semantic conventions, cost accounting, replay record/playback, and failover to a second
+model. An adapter implements `generate` and error mapping, nothing else.
+
+**Built-in adapters**
+
+| Adapter | Crate | Covers | Milestone |
+|---|---|---|---|
+| Local Hugging Face | `model-hf-local` | Hub models run in-process via mistral.rs (built on candle): safetensors or GGUF, CPU / CUDA / Metal, in-situ quantization, streaming, grammar-constrained decoding | M1 |
+| OpenAI-style | `model-openai` | Any OpenAI-compatible chat completions endpoint: OpenAI, vLLM, TGI, llama.cpp server, Ollama, LM Studio, most gateways. Never sends `tools` or `functions`. | M2 |
+| Local decision models | `model-decision` | To confirm. Working reading: small local classifiers and rankers the framework uses for decisions, such as routing a step to a model, flagging prompt injection in observations, or judging eval outputs. | after M2 |
+
+**Local Hugging Face adapter (M1).**
+
+- Models are referenced as `hf:<org>/<name>@<commit-sha>`. The revision is pinned to a commit,
+  weights are only accepted as safetensors or GGUF (no pickle formats), and file hashes are
+  checked after download and recorded in the replay log. Gated models use a Hub token from the
+  `SecretProvider`; `offline = true` uses only the local cache.
+- **Code-action grammar.** Because decoding happens locally, the adapter can constrain output to
+  "free-text thought, then exactly one Python code block" (llguidance grammar). That removes the
+  most common failure of small models, a missing or malformed code block, and the output is still
+  plain Python, not a structured call. Hosted adapters rely on stop sequences and extraction
+  (§4, step 3).
+- Inference runs in-process by default. `out_of_process = true` runs it in a host-side worker
+  (`rusty-agent model serve`), so a GPU out-of-memory crash fails a model call instead of the agent
+  host. This is crash isolation, not a sandbox: weights are trusted, hash-pinned artefacts.
+- One loaded model is shared across concurrent runs behind a bounded request queue.
+- Seeded decoding on a fixed device makes local runs close to reproducible and free, which suits
+  evaluation-first work (§8); the replay log is still the source of truth.
+
+**Adding your own provider (e.g. Bedrock).**
+
+```rust
+pub trait ModelProvider: Send + Sync {
+    fn scheme(&self) -> &'static str;   // "bedrock"
+    fn build(&self, spec: &ModelSpec, secrets: &dyn SecretProvider) -> Result<Arc<dyn Model>>;
+}
+
+registry.register(BedrockProvider::default());
+// agent.toml:  model = "bedrock:<model-id>?region=us-east-1"
+```
+
+A provider is an ordinary crate depending only on `models`. A `templates/model-adapter` example
+shows the shape, and `models::conformance::run(&model)` is the test kit every adapter, built-in or
+user-written, is expected to pass: streaming and mid-stream cancellation, stop sequences, error
+classification, usage reporting, replay round-trip, and a wire-level check (via a recording
+transport for HTTP adapters) that no request ever carries tool definitions.
 
 ## 5. Tools: code in the sandbox (`tools`)
 
@@ -495,16 +573,17 @@ milestone's "done when" includes an eval result, not just a demo.
 | | Scope | Done when |
 |---|---|---|
 | M0 | Workspace skeleton, `protocol`, `testkit`, CI; eval case format and `evals/` layout defined | A fake run completes end-to-end and is scored by a stub eval in tests |
-| M1 | `core` loop with code extraction, one model adapter, `guest` shim + Python image, `tools` packaging, `sandbox-docker`, grant resolver + `sandbox.lock`; `eval` v1: outcome scorers, N trials, pass rate report; first reference agents with cases | `rusty-agent eval` reports a pass rate for the reference suite running in Docker |
-| M2 | Hardening defaults, self-explaining denials, `policy explain` / `policy suggest`, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
+| M1 | `core` loop with code extraction, `models` trait + conformance kit, `model-hf-local` with code-action grammar, `guest` shim + Python image, `tools` packaging, `sandbox-docker`, grant resolver + `sandbox.lock`; `eval` v1: outcome scorers, N trials, pass rate report; first reference agents with cases | `rusty-agent eval` reports a pass rate for the reference suite running in Docker |
+| M2 | `model-openai`; hardening defaults, self-explaining denials, `policy explain` / `policy suggest`, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
 | M3 | `mcp` code mode, `egress` proxy with credential injection; fixture mode for both bridges, side-effect checks, `eval add --from-run` | Model code calls a real MCP server and a keyed HTTP API with no secret in the guest; the same agent is evaluated hermetically against fixtures |
 | M4 | `sandbox-gvisor`, `sandbox-firecracker` with snapshot warm pool | Conformance passes on both; reference suite scores match Docker within noise |
 | M5 | Sub-agents, approval hooks, adversarial eval pack, scheduled live-full runs | Adversarial pack passes on all backends; baselines updated through the eval diff workflow |
 
 ## 12. Open questions
 
-1. **First model provider** for M1: Anthropic, an OpenAI-compatible endpoint (covers vLLM,
-   Ollama and many hosts), or Hugging Face Inference to mirror smolagents.
+1. **Model scope.** Confirm what "local decision models" covers (§4.1 has a working reading),
+   and what the fourth model type Scott listed ("jev") refers to. Also which Hub model is the M1
+   reference, ideally picked by running the reference eval suite on a few candidates.
 2. **Default guest image.** Python version and which packages ship by default (numpy, pandas?).
 3. **Host platforms.** Confirm macOS is dev-only (Docker backend); Firecracker needs Linux + KVM.
 4. **Session reuse.** One sandbox per run, or long-lived sessions shared across runs (a chat)?
@@ -523,4 +602,5 @@ milestone's "done when" includes an eval result, not just a demo.
 - Firecracker: https://github.com/firecracker-microvm/firecracker
 - AWS bulletin 2026-003 (CVE-2026-1386): https://aws.amazon.com/security/security-bulletins/2026-003-AWS
 - bollard: https://docs.rs/crate/bollard/0.21.1
+- mistral.rs (Rust SDK, built on candle): https://docs.rs/crate/mistralrs/0.8.1
 - gVisor: https://gvisor.dev
