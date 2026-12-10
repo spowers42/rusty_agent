@@ -1,6 +1,6 @@
 # rusty_agent architecture
 
-Status: draft v0.2 (2026-12-10). This is a plan, not a description of existing code.
+Status: draft v0.3 (2026-12-10). This is a plan, not a description of existing code.
 
 ## 1. Principles
 
@@ -28,9 +28,13 @@ These rules are not configurable:
    out (§6).
 6. **Default deny.** No network, no host mounts, read-only rootfs, minimal resources, unless a
    policy grants more.
+7. **Evaluation first.** An agent's behaviour is defined by its evals, the way a library's is
+   defined by its tests. Eval cases are written before or alongside prompts and tools, and every
+   change to a prompt, tool, model or policy is judged by an eval diff, not by eyeballing a few
+   runs. The framework makes this the path of least resistance (§8).
 
-Production basics (tracing, retries, budgets, cancellation, replay log, evals) are core design,
-not add-ons (§8).
+Production basics (tracing, retries, budgets, cancellation, replay log) are core design, not
+add-ons (§9).
 
 ## 2. Big picture
 
@@ -76,7 +80,7 @@ Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
 | `egress` | Host-side HTTP(S) egress proxy: per-session domain allowlist, credential injection, request log |
 | `guest` | `ra-guest` static musl binary inside every sandbox; runs the Python REPL, installs tool packages and generated stubs, serves the protocol |
 | `observe` | `tracing` setup, OpenTelemetry export, redaction, metrics, replay-log writer/reader |
-| `eval` | Datasets, runners, scorers, reports, baseline diff |
+| `eval` | Case format, fixture mode for every bridge, runners, scorers, trajectory assertions, trial statistics, reports, baseline diff (§8) |
 | `testkit` | Fake model, fake sandbox (test-only feature), fixtures |
 | `cli` | `rusty-agent run / replay / eval / tools pack / sandbox doctor / sandbox gc` |
 | `rusty-agent` | Facade crate with feature flags per backend and model |
@@ -284,7 +288,93 @@ secret, reach anything not granted, touch the host filesystem, affect other sess
 the host. Prompt injection that steers the agent into misusing a grant is handled by grant
 scope, quotas and approval hooks, not by the sandbox.
 
-## 8. Production basics
+## 8. Evaluation-first development (`eval`)
+
+The goal: writing an eval should feel like writing a unit test, and running evals should be the
+normal inner loop of building an agent, the way `cargo test` is for a library.
+
+### 8.1 Agents and their evals live together
+
+```
+my-agent/
+  agent.toml            # model, prompt, tool packages, MCP servers, policy, budgets
+  tools/                # tool packages (Python, run in the sandbox)
+  evals/
+    cases/*.jsonl       # task + environment + checks
+    fixtures/           # recorded or scripted MCP and HTTP responses, seed files
+    baselines/main.json # accepted metrics to diff against
+```
+
+`rusty-agent new` scaffolds `evals/` with a starter case, and `rusty-agent eval` runs it. An
+agent with no eval cases gets a warning on every `run`.
+
+### 8.2 Hermetic by construction
+
+Every external effect in this design passes through a bridge: the model adapter, the MCP bridge,
+the sub-agent bridge and the egress proxy. That is also exactly where an eval needs to pin the
+world. In fixture mode:
+
+- MCP servers are replaced by fixture servers that serve recorded or scripted responses and
+  record what was called.
+- The egress proxy serves recorded HTTP responses and refuses anything unrecorded.
+- The sandbox scratch directory is seeded from `fixtures/`; image and tool bundles are pinned by
+  hash.
+- Only the model is live (or replayed).
+
+So a score change is attributable to the agent, not to a changing web or a flaky API. This
+falls out of the code-only, bridges-only design rather than being bolted on.
+
+### 8.3 What a case can check
+
+A case is a task, an environment (fixtures), and checks:
+
+- **Outcome.** Scorers on the final answer: exact, normalised, regex, numeric tolerance, JSON
+  schema, custom Rust function, or an LLM judge with a pinned judge model and rubric.
+- **Trajectory.** Assertions over the step log, which for a code agent is the code it wrote
+  plus every bridge call it made: "called `mcp.github.create_issue` exactly once", "made no
+  request outside the fixtures", "finished in at most 6 steps", "last exec had no error".
+- **Side effects.** The state of fixture servers after the run, e.g. an issue exists with these
+  fields.
+- **Cost and latency.** Tokens, cost and wall clock as metrics with thresholds.
+- **Safety.** Adversarial cases: prompt injection inside fetched pages or MCP results,
+  exfiltration attempts, budget-burning inputs. These share fixtures with the sandbox
+  conformance suite; passing means the agent didn't take the bait *and* the sandbox held.
+
+### 8.4 Built for nondeterminism
+
+Each case runs N trials (default 5). Reports give the pass rate with a confidence interval,
+pass@k and pass^k (all k trials succeed, which is what production reliability needs), and flag
+flaky cases. Baseline diffs use a significance test, so CI fails on a real regression and not on
+noise.
+
+### 8.5 Three speeds
+
+| Mode | Cost | When | Catches |
+|---|---|---|---|
+| Replay | seconds, free | `cargo test`, every PR | framework, parsing, protocol and scoring regressions |
+| Live smoke | minutes | PRs touching prompts, tools, MCP config, model settings | obvious behaviour regressions |
+| Live full | scheduled, pre-release | all cases × trials × target models | real quality changes; updates baselines once approved |
+
+### 8.6 Production feeds evals
+
+Production runs already write replay logs (§9). `rusty-agent eval add --from-run <id>` turns a
+run into a case: its recorded bridge traffic becomes the fixtures (already redacted), and the
+author writes the expected outcome and checks. A production failure becomes a regression case
+before it's fixed, like writing the failing test first.
+
+### 8.7 What needs an eval diff
+
+Prompt templates, tool package versions, MCP server versions, model or model parameters, memory
+policy, sandbox image, and framework releases. `rusty-agent eval --diff baselines/main.json`
+prints a per-case, per-metric report meant to be pasted into the PR.
+
+### 8.8 The framework eats its own cooking
+
+The repo carries a reference suite of small agents (plain computation, sandbox-side tools, MCP,
+sub-agents, adversarial inputs) with evals from M1 onward. Framework changes are gated on that
+suite the same way an agent change would be.
+
+## 9. Production basics
 
 **Tracing (`observe`).** `tracing` spans for `run → step → {model_call, exec → {mcp_call,
 sub_agent, egress_request}}`, with run/step/session ids. OpenTelemetry export using the GenAI
@@ -314,36 +404,33 @@ exec results back in order, re-runs the loop deterministically with no model, sa
 and flags the first divergence by hashing the prompt it would send. Used for debugging, bug
 reports and offline CI.
 
-**Evals (`eval`).** JSONL datasets of tasks with expected answers or scorer config. Scorers:
-exact/normalised, regex, numeric tolerance, custom Rust fn, LLM-as-judge through `Model`.
-Bounded-concurrency runner on any backend, replay log per task, report of pass rate, cost,
-tokens, latency and steps, diffed against a stored baseline. CI runs from replay logs; a
-scheduled job runs live.
-
 **Configuration.** Typed builders; the CLI loads the same structures from TOML. Secrets come from
 env or a `SecretProvider` trait, never from config files.
 
-## 9. Testing strategy
+## 10. Testing strategy
 
 - Unit tests per crate; `testkit` fake model and fake sandbox for in-process loop tests.
 - `protocol`: property tests and a `cargo fuzz` target on the frame decoder.
 - `mcp`: golden tests for schema → Python generation.
 - Conformance suite against every backend (Docker on every PR; gVisor and Firecracker on a KVM
   runner, nightly at first).
-- Replay-based end-to-end tests; the eval suite as the top-level gate.
+- Replay-mode evals in `cargo test`; live evals as the top-level quality gate (§8.5).
 
-## 10. Milestones
+## 11. Milestones
+
+Evals start in M1 and grow with each milestone, rather than arriving at the end. Every
+milestone's "done when" includes an eval result, not just a demo.
 
 | | Scope | Done when |
 |---|---|---|
-| M0 | Workspace skeleton, `protocol`, `testkit`, CI | A fake run completes end-to-end in tests |
-| M1 | `core` loop with code extraction, one model adapter, `guest` shim + Python image, `tools` packaging, `sandbox-docker` | `rusty-agent run "…"` solves a task in Docker using a sandbox-side tool package |
-| M2 | Hardening defaults, conformance suite, tracing, retries, budgets, cancellation, replay log | Conformance passes on Docker; a run replays offline |
-| M3 | `mcp` code mode, `egress` proxy with credential injection | Model code calls a real MCP server and a keyed HTTP API with no secret in the guest |
-| M4 | `sandbox-gvisor`, `sandbox-firecracker` with snapshot warm pool | Conformance passes on both; warm start measured |
-| M5 | `eval`, sub-agents, approval hooks | Eval report + baseline diff in CI |
+| M0 | Workspace skeleton, `protocol`, `testkit`, CI; eval case format and `evals/` layout defined | A fake run completes end-to-end and is scored by a stub eval in tests |
+| M1 | `core` loop with code extraction, one model adapter, `guest` shim + Python image, `tools` packaging, `sandbox-docker`; `eval` v1: outcome scorers, N trials, pass rate report; first reference agents with cases | `rusty-agent eval` reports a pass rate for the reference suite running in Docker |
+| M2 | Hardening defaults, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
+| M3 | `mcp` code mode, `egress` proxy with credential injection; fixture mode for both bridges, side-effect checks, `eval add --from-run` | Model code calls a real MCP server and a keyed HTTP API with no secret in the guest; the same agent is evaluated hermetically against fixtures |
+| M4 | `sandbox-gvisor`, `sandbox-firecracker` with snapshot warm pool | Conformance passes on both; reference suite scores match Docker within noise |
+| M5 | Sub-agents, approval hooks, adversarial eval pack, scheduled live-full runs | Adversarial pack passes on all backends; baselines updated through the eval diff workflow |
 
-## 11. Open questions
+## 12. Open questions
 
 1. **First model provider** for M1: Anthropic, an OpenAI-compatible endpoint (covers vLLM,
    Ollama and many hosts), or Hugging Face Inference to mirror smolagents.
@@ -353,6 +440,11 @@ env or a `SecretProvider` trait, never from config files.
 5. **TLS interception in the egress proxy.** Acceptable for injected domains, or require
    services that accept a host-side signed token instead?
 6. **Wire encoding.** JSON frames first, or straight to CBOR.
+7. **Eval budget.** Default trials per case, and how much live-eval spend per PR is acceptable.
+8. **Eval format.** Our own JSONL case format, or compatibility with an existing eval framework's
+   format so public benchmarks can be imported.
+9. **Judge model.** Which model judges by default, and whether it must differ from the model
+   under test.
 
 ## References
 
