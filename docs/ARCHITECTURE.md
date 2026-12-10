@@ -1,334 +1,363 @@
 # rusty_agent architecture
 
-Status: draft v0.1 (2026-12-10). This is a plan, not a description of existing code.
+Status: draft v0.2 (2026-12-10). This is a plan, not a description of existing code.
 
-## 1. Goals and non-goals
+## 1. Principles
 
-**Goal.** A production-grade *code agent* framework in Rust, in the spirit of Hugging Face
-smolagents: the model writes its actions as code, the code runs, and the results come back as
-observations. Unlike smolagents, untrusted code **never** runs in the host process, and the
-sandbox never holds a secret.
+**rusty_agent is a code-writing agent. It is not a tool-calling agent.** The model writes
+Python; the Python runs in an isolated sandbox; what the code prints comes back as the
+observation. This is smolagents' default `CodeAgent` design, hardened for production.
 
-Design goals, in priority order:
+These rules are not configurable:
 
-1. **Secure by construction.** LLM-generated code, tool output and anything read from the web are
-   untrusted. The only place they execute is an external container or microVM. Every capability
-   (network, filesystem, tools) is off unless granted.
-2. **Secrets stay on the host.** API keys, credentials and model access live in the host process.
-   The guest reaches the outside world only through host-side tool RPC that the host validates
-   and authorises per call.
-3. **Small, legible core.** One agent loop that fits in a reader's head, like smolagents.
-   Backends, models and tools are plug-ins behind traits.
-4. **Operable.** Tracing, retries, budgets, cancellation, a replay log and an eval harness are
-   part of the core design, not add-ons.
-5. **Deterministic when it matters.** Any run can be replayed from its log without calling a
-   model, a tool or a sandbox, for debugging and regression tests.
+1. **Every action is code.** The model's only output channel for actions is a code block. There
+   is no JSON / structured tool-call mode, no native provider tool-use API, and no fallback to
+   either when the model misbehaves. A reply without a valid code block is an error observation,
+   and the model tries again.
+2. **Tools are code that runs in the sandbox.** A tool is a Python function the model's code
+   imports and calls. Tool implementations execute inside the guest, next to the model's code,
+   so they compose freely: loops, filtering, chaining, holding large intermediate results in
+   variables without sending them through the model.
+3. **MCP is code mode only.** MCP servers are presented to the guest as generated, typed Python
+   modules. The model calls them from code like any other function. MCP tools are never exposed
+   to the model as structured tool definitions.
+4. **Untrusted code never runs on the host.** Model-written code and tool code run only in an
+   external container or microVM. There is no in-process executor outside of tests.
+5. **No secrets in the guest.** Credentials stay on the host. Code in the sandbox reaches
+   credentialed services only through host-mediated channels that inject credentials on the way
+   out (§6).
+6. **Default deny.** No network, no host mounts, read-only rootfs, minimal resources, unless a
+   policy grants more.
 
-Non-goals (for now): a Python-AST "safe interpreter" like smolagents' `LocalPythonExecutor`
-(we rely on real isolation instead); a hosted service; a GUI; JSON-only tool-calling agents
-(may come later as a second agent type that reuses the same loop).
+Production basics (tracing, retries, budgets, cancellation, replay log, evals) are core design,
+not add-ons (§8).
 
 ## 2. Big picture
 
 ```
-                         HOST (trusted)                                   GUEST (untrusted)
- ┌─────────────────────────────────────────────────────────────┐   ┌───────────────────────────┐
- │  Agent loop (core)                                          │   │  ra-guest shim (PID 1 /   │
- │   ├─ Model adapter ──► LLM API   (holds API keys)           │   │  entrypoint, static Rust) │
- │   ├─ Memory / step log ──► Replay log (JSONL)               │   │   ├─ Python interpreter   │
- │   ├─ Budgets, retries, cancellation, tracing                │   │   │   (persistent REPL    │
- │   └─ Executor ─────────────┐                                │   │   │    state per session) │
- │                            ▼                                │   │   └─ generated `tools`    │
- │  Sandbox session  ◄──── framed protocol ────────────────────┼───┼─►     module: stubs that  │
- │   (Docker/Podman │ gVisor │ Firecracker)   stdio or vsock   │   │       RPC to the host     │
- │                            │                                │   └───────────────────────────┘
- │  Tool broker  ◄────────────┘  ToolCall{name,args}           │     no network, no secrets,
- │   ├─ schema validation, policy, quotas, size caps           │     read-only rootfs, tmpfs
- │   └─ Tool impls (web search, HTTP, DB, sub-agents...)       │
- └─────────────────────────────────────────────────────────────┘
+                   HOST (trusted)                                    GUEST (untrusted)
+ ┌────────────────────────────────────────────────┐    ┌────────────────────────────────────────┐
+ │ Agent loop                                     │    │ ra-guest shim (static Rust, entrypoint)│
+ │  ├─ Model adapter ──► LLM API (keys on host)   │    │  └─ Python REPL (state kept per run)   │
+ │  │    text in, text out. No tool-use API.      │    │       model code ─┬─► tools/*  (sandbox │
+ │  ├─ Code extractor (code block or error)       │    │                   │     code, run here) │
+ │  ├─ Budgets, retries, cancel, tracing          │    │                   ├─► mcp/<server>/*    │
+ │  └─ Replay log                                 │    │                   │   (generated stubs) │
+ │                                                │    │                   ├─► agents/*          │
+ │ Session ◄─── framed protocol, stdio/vsock ─────┼────┼─►                 │   (sub-agent stubs) │
+ │  ├─ MCP bridge ──► MCP servers (auth on host)  │    │                   └─► HTTP to granted   │
+ │  ├─ Sub-agent bridge ──► child Agent runs      │    │                       domains only      │
+ │  └─ Egress proxy (allowlist + credential       │◄───┼── HTTP via proxy                        │
+ │       injection, logs every request)           │    │ no NIC except via proxy, no secrets    │
+ └────────────────────────────────────────────────┘    └────────────────────────────────────────┘
 ```
 
-This is smolagents' "run just the code snippets in a sandbox" approach, with its main limit
-removed: smolagents' remote executors can't run managed sub-agents because the sandbox has no
-model credentials. Here a sub-agent is just another **host-side tool**, so multi-agent setups
-work without ever putting a key in the guest.
+The host runs the model and the loop and holds credentials. The guest runs every action. The
+channel between them carries code to run, output back, and three narrow bridges (MCP, sub-agents,
+egress HTTP). None of those is a "tool call" the model makes; each is something *code in the
+sandbox* does.
 
 ## 3. Workspace layout
 
-Cargo workspace, crates under `crates/`. Published names use the `rusty-agent-` prefix; the short
-names below are the directory names.
+Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
+`license = "MIT OR Apache-2.0"`. Published names use the `rusty-agent-` prefix.
 
-| Crate | Purpose | Depends on |
-|---|---|---|
-| `core` | Agent loop, step types, memory, prompts, budgets, the `Agent` builder | `tools`, `models`, `sandbox`, `protocol`, `observe` |
-| `tools` | `Tool` trait, JSON-schema types, registry, tool broker and policy | `protocol` |
-| `tools-macros` | `#[tool]` proc macro: derives schema + guest stub from a Rust fn | — |
-| `models` | `Model` trait, request/response types, streaming, retry policy; adapters behind features (`anthropic`, `openai-compat`, `hf`, `ollama`) | `observe` |
-| `protocol` | Host↔guest wire protocol: message types, framing, version handshake, limits. `no_std`-friendly, no tokio | — |
-| `sandbox` | `SandboxProvider` / `Session` traits, `SandboxPolicy`, lifecycle, warm pool, reaper, **conformance test suite** | `protocol` |
-| `sandbox-oci` | Docker and Podman via the Docker-compatible API (`bollard`); selectable OCI runtime (`runc`, `runsc`, `kata`) | `sandbox` |
-| `sandbox-gvisor` | Daemonless gVisor: drives `runsc` directly with a generated OCI bundle | `sandbox` |
-| `sandbox-firecracker` | Firecracker + jailer, vsock transport, snapshot/restore warm pool | `sandbox` |
-| `guest` | `ra-guest` static musl binary that runs inside every sandbox; Python bootstrap + tool-stub generator | `protocol` |
-| `observe` | `tracing` setup, OpenTelemetry export, redaction, metrics, replay-log writer/reader | — |
-| `eval` | Dataset format, runners, scorers, reports, baseline comparison | `core`, `observe` |
-| `testkit` | Fake model, fake sandbox (in-process, **test only**), fixtures | `core` |
-| `cli` | `rusty-agent run / replay / eval / sandbox doctor / sandbox gc` | everything |
-| `rusty-agent` | Facade crate re-exporting the public API with feature flags per backend/model | everything |
+| Crate | Purpose |
+|---|---|
+| `core` | Agent loop, step types, memory, prompts, code extraction, budgets, `Agent` builder |
+| `models` | `Model` trait (messages in, text out, streaming), retry policy; adapters behind features. Adapters never send tool definitions. |
+| `tools` | Tool *packaging*: `ToolPackage` manifest, loader, hashing, prompt rendering of signatures/docstrings. No host-side tool execution. |
+| `mcp` | Host MCP client, schema → Python module generator (code mode), MCP bridge that serves guest calls |
+| `protocol` | Host↔guest wire protocol: messages, framing, handshake, limits. No tokio. |
+| `sandbox` | `SandboxProvider` / `Session` traits, `SandboxPolicy`, warm pool, reaper, conformance suite |
+| `sandbox-docker` | Docker and rootless Podman via the Docker-compatible API (`bollard`); selectable OCI runtime (`runc`, `runsc`, `kata`) |
+| `sandbox-gvisor` | Daemonless gVisor: drives `runsc` with a generated OCI bundle |
+| `sandbox-firecracker` | Firecracker + jailer, vsock transport, snapshot/restore warm pool |
+| `egress` | Host-side HTTP(S) egress proxy: per-session domain allowlist, credential injection, request log |
+| `guest` | `ra-guest` static musl binary inside every sandbox; runs the Python REPL, installs tool packages and generated stubs, serves the protocol |
+| `observe` | `tracing` setup, OpenTelemetry export, redaction, metrics, replay-log writer/reader |
+| `eval` | Datasets, runners, scorers, reports, baseline diff |
+| `testkit` | Fake model, fake sandbox (test-only feature), fixtures |
+| `cli` | `rusty-agent run / replay / eval / tools pack / sandbox doctor / sandbox gc` |
+| `rusty-agent` | Facade crate with feature flags per backend and model |
 
-Guest images live in `images/` (Dockerfile / rootfs build for Firecracker), built reproducibly
-and pinned by digest.
+Guest images live in `images/`, built reproducibly and pinned by digest. Workspace rules:
+`#![forbid(unsafe_code)]` except documented FFI; `thiserror` in libraries, `anyhow` only in
+`cli`; tokio; clippy pedantic with `-D warnings`; `cargo-deny` and `cargo-audit` in CI.
 
-Workspace-wide rules: `#![forbid(unsafe_code)]` everywhere except where a backend truly needs
-FFI (documented per crate); `thiserror` for library errors, `anyhow` only in `cli`; tokio as the
-async runtime; `cargo-deny` + `cargo-audit` in CI; a declared MSRV.
+## 4. Agent loop (`core`)
 
-## 4. Core agent loop (`core`)
+A run is a sequence of **steps**. Each step:
 
-A run is a state machine over **steps**. Each step:
+1. Build the prompt: system prompt, the API reference for everything importable in the guest
+   (tools, MCP modules, sub-agents: signatures + docstrings), task, and memory of earlier steps
+   (truncated or summarised by a `MemoryPolicy`).
+2. Call the model. The adapter sends plain messages and gets text back. It never enables the
+   provider's tool-use feature.
+3. Extract exactly one code block. No block, several blocks, or a syntax error the guest reports
+   at parse time become an error observation; the model gets a bounded number of retries per
+   step. There is no other path.
+4. Send the code to the guest as `Exec`. The code runs in the persistent REPL, calling tools,
+   MCP modules and sub-agents as plain Python.
+5. Collect what the code printed (capped), errors with tracebacks, and `final_answer(...)` if it
+   was called. `final_answer` is a function in the guest, not a tool call.
+6. Append the step to memory and the replay log; check budgets; stop on final answer, budget,
+   cancel or fatal error.
 
-1. Build the prompt from system prompt + task + memory (previous steps, truncated/summarised
-   by a pluggable `MemoryPolicy`).
-2. Call the model (streaming). Parse out a code block (```` ```py ... ``` ````); a missing or
-   malformed block becomes an observation telling the model what went wrong (bounded retries).
-3. Send the code to the sandbox session as `Exec`. While it runs, the guest may issue any number
-   of `ToolCall`s, which the tool broker serves.
-4. Collect stdout/stderr (capped), tool results, errors and an optional `final_answer`.
-5. Append a `Step` record to memory and to the replay log. Check budgets. Stop if
-   `final_answer` was called, a budget is exhausted, or the run was cancelled.
-
-Optional planning steps (smolagents' `planning_interval`) are a step kind that calls the model
-without executing code.
+Variables persist across steps within a run, as in smolagents.
 
 ```rust
 let agent = Agent::builder()
-    .model(AnthropicModel::from_env()?)                // keys read on the host only
-    .tool(WebSearch::new(search_key))
-    .tool(sub_agent("researcher", researcher_agent))  // managed agent = host-side tool
+    .model(AnthropicModel::from_env()?)                  // key stays on the host
+    .tools(ToolPackage::from_dir("tools/web")?)          // Python, runs in the sandbox
+    .mcp(McpServer::stdio("github-mcp").credentials(gh_token)) // exposed as `mcp.github`
+    .sub_agent("researcher", researcher_agent)           // exposed as `agents.researcher(...)`
+    .egress(Egress::allow("api.search.example").inject_header("Authorization", search_key))
     .sandbox(FirecrackerProvider::new(fc_config)?)
-    .policy(SandboxPolicy::default())                 // default-deny, see §7
+    .policy(SandboxPolicy::default())
     .budget(Budget { max_steps: 20, max_tokens: 200_000, wall_clock: 10.min(), max_cost_usd: Some(2.0) })
-    .replay_log(ReplayLog::file("runs/"))
+    .replay_log(ReplayLog::dir("runs/"))
     .build()?;
 
 let outcome = agent.run("...", CancellationToken::new()).await?;
 ```
 
-Key types: `Run`, `Step { kind, model_call, code, exec_result, tool_calls, usage, timings }`,
-`Outcome { answer: Option<Value>, status: Finished | BudgetExceeded | Cancelled | Failed, steps }`.
-State persists across steps within one run (the guest keeps a live Python REPL), matching
-smolagents' behaviour where variables from step N are visible in step N+1.
+Guest language: Python, because models write it best and smolagents prompts assume it. The
+protocol does not depend on it, so a Deno/TypeScript guest can come later.
 
-**Guest language.** Python first, because models write it best and it matches smolagents
-prompts. The protocol is language-neutral; a JavaScript (Deno) guest is a later addition, not a
-redesign.
+## 5. Tools: code in the sandbox (`tools`)
 
-## 5. Tools and the host-side tool broker (`tools`)
+A **tool** is a Python function with type hints and a docstring. A **tool package** is a
+directory (or wheel) plus a manifest:
 
-```rust
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn spec(&self) -> &ToolSpec;   // name, description, input/output JSON schema, flags
-    async fn call(&self, args: Value, ctx: ToolCtx) -> Result<Value, ToolError>;
-}
+```toml
+# tools/web/rusty-tool.toml
+name = "web"
+version = "0.3.0"
+python = ">=3.12"
+exports = ["web.search", "web.fetch_text"]
+egress = ["api.search.example", "*.wikipedia.org"]  # domains this package needs, if any
+requires = ["httpx==0.28.1"]                          # vendored at pack time, never installed from the network at run time
 ```
 
-`ToolSpec` flags: `idempotent` (safe to retry), `side_effects` (none / read / write / external),
-`max_output_bytes`, `timeout`, `rate_limit`. `#[tool]` derives the schema from a typed Rust
-function with `schemars` and generates the doc string the model sees.
+- `rusty-agent tools pack` vendors dependencies and produces a content-hashed bundle. Bundles
+  are either baked into the guest image (fast start) or copied into the session at start
+  (flexible). Either way they are pinned by hash and recorded in the replay log.
+- The host reads signatures and docstrings from the bundle (via a one-off introspection run in a
+  sandbox, cached by hash) and renders them into the prompt as an API reference. The host never
+  imports or runs tool code.
+- Because tools run beside the model's code, the framework does not wrap individual tool calls.
+  Retries, timeouts and error handling inside a tool are that tool's own Python. The framework's
+  guarantees are at the `Exec` level (timeouts, output caps, resource limits) and at the bridges.
 
-**How a tool call works.**
+A small standard library ships with the guest: `final_answer`, structured printing helpers,
+and an `http` helper that goes through the egress proxy.
 
-1. At session start the host sends the guest the tool specs (names, signatures, docstrings —
-   never implementations or credentials). The shim generates a Python module of stubs so the
-   model's code can call `web_search(query="...")` naturally.
-2. A stub serialises the call to a `ToolCall { call_id, name, args }` frame and blocks.
-3. The **tool broker** on the host treats it as hostile input: checks the tool exists and is
-   enabled for this run, validates `args` against the schema, applies policy (allowlists,
-   per-tool and per-run quotas, rate limits), then runs the tool with the host's credentials
-   inside a tracing span and a timeout.
-4. The result is size-capped, optionally redacted, and returned as `ToolResult`. Large or binary
-   results go to a host-side content-addressed blob store and the guest gets a handle.
-5. `final_answer(value)` is a built-in tool the broker intercepts to end the run.
+## 6. The three bridges, and how secrets stay out
 
-Because every outbound effect goes through the broker, the broker is also where we add human
-approval hooks (`ApprovalPolicy` for `side_effects = external` tools), audit logging and
-cost accounting.
+Code in the guest sometimes needs the outside world. It never gets a credential; it gets a
+narrow, host-mediated path instead.
 
-## 6. Sandbox abstraction (`sandbox`)
+### 6.1 MCP in code mode (`mcp`)
+
+1. The host connects to configured MCP servers (stdio or HTTP) and owns their auth (tokens,
+   OAuth). MCP servers run on the host side or wherever they're configured, never in the guest.
+2. At session start, `mcp` turns each server's tool schemas into a typed Python module
+   (`mcp/github/__init__.py` with `def create_issue(repo: str, title: str, body: str = "") -> dict:`
+   and the server's descriptions as docstrings), plus a file-tree index the model's code can
+   browse for progressive disclosure on large servers.
+3. A generated function sends an `McpCall { server, tool, args }` frame over the session channel.
+   The host bridge validates `args` against the schema, applies the per-server policy (allowed
+   tools, quotas, approval hooks for write actions), forwards to the MCP server, and returns the
+   result to the calling code.
+4. Results land in Python variables. Only what the code prints reaches the model, so large MCP
+   results can be filtered or joined in the sandbox without spending tokens.
+
+The model sees MCP only as Python API docs. It never sees an MCP tool as a callable structured
+tool.
+
+### 6.2 Sub-agents
+
+A managed agent is exposed as `agents.<name>(task: str, **kwargs) -> Any`. The call sends a
+`SubAgentCall` frame; the host starts a child `Agent` run in **its own sandbox**, with its own
+budget carved from the parent's, and returns its final answer. This is still code mode: the
+parent's code decides when and how to call it, and can call several in a loop. It also removes
+smolagents' limit that managed agents don't work with remote executors (the sandbox has no model
+credentials), since the child's model call happens on the host.
+
+### 6.3 Egress proxy (`egress`)
+
+The guest has no network interface of its own. When a session's policy grants egress, the guest
+gets one route: an HTTP(S) proxy on the host side of the channel (vsock for Firecracker, a
+dedicated internal network or socket for containers).
+
+- **Allowlist.** The session's allowlist is the union of the `egress` entries of the tool
+  packages loaded, plus anything the application adds. Everything else is refused.
+- **Credential injection.** For a configured domain, the proxy adds the credential (header,
+  query param, or mTLS) on the way out. The guest sends `GET https://api.search.example/...`
+  with no key; the key exists only in host memory.
+- **Logging and limits.** Every request is logged (method, host, path, status, bytes) into the
+  trace and replay log, with per-session rate and byte limits.
+
+TLS: the proxy must terminate TLS to inject headers, so the guest image trusts a per-session CA
+generated by the host. Domains that don't need injection can be tunnelled (CONNECT) without
+interception.
+
+**Trade-off, stated plainly.** Grants are per session, not per tool: if `web` is loaded, the
+model's own code can also reach `api.search.example` with the injected key. That's inherent to
+"tools are code in the same sandbox". The mitigations are the allowlist, per-domain quotas,
+method/path rules on the proxy (e.g. read-only `GET /search` only), and approval hooks for
+writes. The guarantee we keep is that the secret itself never enters the guest, so it can't be
+exfiltrated and reused elsewhere.
+
+## 7. Sandbox abstraction and hardening (`sandbox`)
 
 ```rust
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn isolation(&self) -> IsolationLevel;          // Container | UserspaceKernel | MicroVm
-    async fn create(&self, policy: &SandboxPolicy, ct: CancellationToken) -> Result<Box<dyn Session>>;
+    async fn create(&self, spec: &SessionSpec, ct: CancellationToken) -> Result<Box<dyn Session>>;
 }
 
 #[async_trait]
 pub trait Session: Send {
     fn transport(&mut self) -> &mut dyn Transport;  // framed duplex stream to ra-guest
-    async fn shutdown(self: Box<Self>, grace: Duration) -> Result<()>;  // always force-kills after grace
-    fn id(&self) -> &SessionId;                      // also used as a label for the reaper
+    async fn shutdown(self: Box<Self>, grace: Duration) -> Result<()>;  // force-kill after grace
+    fn id(&self) -> &SessionId;                      // label used by the reaper
 }
 ```
 
-The executor in `core` only speaks `protocol` over `Transport`; it never knows which backend it
-is on. A `SandboxPolicy` is declarative and backend-neutral (§7); each backend maps it onto its
-own knobs and **refuses to start** if it can't honour a setting, rather than silently weakening
-it.
-
-Shared machinery: a **warm pool** (pre-created sessions, never reused across runs unless the
-backend can restore a clean snapshot), and a **reaper** that finds and kills orphaned sandboxes
-by label after a host crash.
-
-**Conformance suite.** `sandbox` ships a test suite every backend must pass, including hostile
-tests run from inside the guest: open a socket, resolve DNS, write to rootfs, read `/proc` for
-host info, look for secrets in env and files, fork-bomb, allocate past the memory limit, spin
-past the CPU/time limit, flood stdout, send oversized/malformed frames, and outlive a cancel.
+`SessionSpec` = image digest + tool bundles + generated MCP/sub-agent stubs + `SandboxPolicy`.
+Backends map the policy onto their own controls and **refuse to start** if they can't honour a
+setting. An application can require a minimum `IsolationLevel`.
 
 ### Wire protocol (`protocol`)
 
-Length-prefixed frames (u32 length, hard max e.g. 4 MiB), JSON body for debuggability at first
-(switchable to CBOR behind a version flag). First message is a version handshake; mismatches
-fail closed.
+Length-prefixed frames (u32, hard max e.g. 4 MiB), JSON bodies first, CBOR possible later behind
+the version handshake. Mismatched versions fail closed.
 
-Host → guest: `Hello`, `DefineTools`, `Exec { exec_id, code, timeout }`, `ToolResult`, `Cancel`, `Shutdown`.
-Guest → host: `Ready`, `Output { stream, chunk }`, `ToolCall`, `ExecDone { status, final_answer?, error? }`, `Heartbeat`.
+- Host → guest: `Hello`, `Install { bundles, stubs }`, `Exec { exec_id, code, timeout }`,
+  `McpResult`, `SubAgentResult`, `Cancel`, `Shutdown`.
+- Guest → host: `Ready`, `Output { stream, chunk }`, `McpCall`, `SubAgentCall`,
+  `ExecDone { status, final_answer?, error? }`, `Heartbeat`.
 
-Transport per backend: Docker/Podman and gVisor use the shim's stdio (no host socket mounted
-into the guest); Firecracker uses **vsock**. Nothing uses a network interface.
+Egress HTTP is multiplexed separately (its own vsock port or socket), not over this channel.
+The host treats every guest frame as hostile: size limits, schema validation, rate limits, no
+panics on bad input.
 
 ### Backends
 
-| | `sandbox-oci` (Docker/Podman) | `sandbox-gvisor` | `sandbox-firecracker` |
+| | `sandbox-docker` | `sandbox-gvisor` | `sandbox-firecracker` |
 |---|---|---|---|
-| Isolation | Linux namespaces + seccomp (shared host kernel) | User-space kernel (Sentry) intercepts syscalls | Hardware virtualisation (KVM), minimal VMM |
-| Use for | Local dev, CI, macOS/Windows hosts | Default for Linux production without KVM | Highest-assurance production, multi-tenant |
-| Start time | ~100s of ms | ~100s of ms | ~100 ms cold; much less from snapshot |
-| Driven by | `bollard` against Docker or rootless Podman socket | `runsc` CLI with generated OCI bundle | Firecracker API over its Unix socket, launched via `jailer` |
-| Notes | Can also select `runsc` or `kata` as runtime, giving gVisor/Kata through Docker | Daemonless; good fit for Kubernetes-free deployments | Linux + KVM only; pin ≥ v1.14.1 / v1.13.2 (CVE-2026-1386, jailer symlink overwrite) |
+| Isolation | Namespaces + seccomp, shared kernel | User-space kernel (Sentry) | KVM microVM |
+| Use for | Local dev, CI, macOS/Windows | Linux production without KVM | Highest assurance, multi-tenant |
+| Driven by | `bollard` against Docker or rootless Podman | `runsc` CLI with OCI bundle | Firecracker API socket, launched via `jailer` |
+| Transport | shim stdio | shim stdio | vsock |
+| Notes | Can select `runsc`/`kata` as runtime | Daemonless | Linux + KVM only; pin ≥ v1.14.1 / v1.13.2 (CVE-2026-1386, jailer symlink overwrite) |
 
-`IsolationLevel` lets an application require a floor, e.g. "refuse to run on anything weaker
-than `UserspaceKernel` in production".
-
-There is **no in-process executor** in non-test builds. `testkit`'s fake sandbox is behind a
-`test-only` feature and its name says so.
-
-## 7. Default-deny hardening
-
-`SandboxPolicy::default()` is the locked-down policy; every relaxation is an explicit, logged
-builder call.
+### Default-deny policy
 
 | Control | Default | Docker/Podman | gVisor | Firecracker |
 |---|---|---|---|---|
-| Network | **none** | `network_mode=none` | `--network=none` | no virtio-net device; vsock only |
-| Root filesystem | read-only, image pinned by digest | `read_only=true` | read-only bundle rootfs | read-only root drive |
-| Scratch space | tmpfs, size-capped (e.g. 256 MiB) | `tmpfs /tmp:size=…,noexec?` | overlay in memory, capped | second small ephemeral drive |
-| User | non-root, fixed UID | `user=65534`, prefer rootless Podman / userns-remap | rootless `runsc` | jailer drops to unprivileged UID; guest runs shim as non-root |
-| Capabilities | none | `cap_drop=ALL`, `no-new-privileges` | same in OCI spec | n/a in guest; jailer seccomp on VMM |
-| Syscalls | restricted | default seccomp, tighter custom profile later | Sentry + runsc seccomp | Firecracker's built-in seccomp filters |
-| CPU / memory / PIDs | 1 vCPU, 512 MiB, 128 PIDs | cgroup limits | cgroup limits | vCPU/mem config + jailer cgroups |
-| Wall clock | per-exec and per-session timeouts, enforced by host | host kill | host kill | host kill |
-| I/O | output caps on stdout/stderr and frames | host-side caps | host-side caps | + drive rate limiters |
-| Mounts | none from host | no bind mounts, never the Docker socket | none | none |
-| Env | empty except `LANG`, `PATH`, `HOME` | explicit env | explicit env | kernel cmdline carries nothing secret |
-| Secrets | **never** | — | — | — |
+| Network | none; optional proxy-only egress (§6.3) | `network_mode=none`, or internal network reaching only the proxy | `--network=none` + proxy socket | no virtio-net; vsock only |
+| Root filesystem | read-only, pinned by digest | `read_only=true` | read-only rootfs | read-only root drive |
+| Scratch | tmpfs, capped (e.g. 256 MiB) | `tmpfs /tmp:size=…` | in-memory overlay, capped | small ephemeral drive |
+| User | non-root fixed UID | rootless Podman / userns, `user=65534` | rootless `runsc` | jailer drops privileges; shim runs as non-root in guest |
+| Capabilities | none | `cap_drop=ALL`, `no-new-privileges` | same in OCI spec | jailer seccomp on the VMM |
+| CPU / memory / PIDs | 1 vCPU, 512 MiB, 128 | cgroups | cgroups | VM config + jailer cgroups |
+| Time | per-exec and per-session timeouts, host-enforced | host kill | host kill | host kill |
+| Output | caps on stdout/stderr and frames | host-side | host-side | host-side + drive rate limits |
+| Mounts | none from host, never the Docker socket | — | — | — |
+| Env / secrets | minimal env, **no secrets ever** | — | — | — |
 
-If a task genuinely needs egress from the guest (e.g. `pip install`), the only relaxation offered
-is `NetworkPolicy::EgressProxy { allow: [domains] }`: a host-side proxy with a domain allowlist,
-logging every request. Even then, credentials stay on the host. The preferred answer is a
-host-side tool or a pre-built image.
+**Conformance suite.** Every backend must pass hostile tests run from inside the guest: open a
+raw socket, resolve DNS, reach a non-allowlisted domain through the proxy, look for secrets in
+env/files/proxy responses, write to rootfs, read host info from `/proc`, fork-bomb, exceed
+memory/CPU/time, flood stdout, send malformed or oversized frames, and survive a cancel.
 
-**Threat model, briefly.** Untrusted: model output, tool output, anything fetched, the whole
-guest. Trusted: the host binary and its configuration. We assume the guest is fully compromised
-and ask what it can do: it can call the tools it was granted, within their quotas, and burn its
-CPU/memory/time budget. It must not be able to read secrets, reach the network, touch the host
-filesystem, affect other sessions, or crash the host (all protocol input is size-checked and
-schema-validated; no `unwrap` on guest data). Prompt-injection that steers the agent into
-misusing a granted tool is mitigated by tool policy and approval hooks, not by the sandbox.
+**Threat model.** Untrusted: model output, tool output, anything fetched, the whole guest
+including tool code. Trusted: the host binary and its configuration. Assume the guest is fully
+compromised. It can use what the session was granted (allowlisted domains via the proxy, allowed
+MCP tools, sub-agents within budget) and burn its resource budget. It must not be able to read a
+secret, reach anything not granted, touch the host filesystem, affect other sessions, or crash
+the host. Prompt injection that steers the agent into misusing a grant is handled by grant
+scope, quotas and approval hooks, not by the sandbox.
 
 ## 8. Production basics
 
-**Tracing and metrics (`observe`).** `tracing` spans for `run → step → {model_call, exec,
-tool_call}` with run/step/session ids. Export via OpenTelemetry using the GenAI semantic
-conventions for model calls (model, tokens, latency, finish reason). Metrics: steps per run,
-token and cost totals, sandbox start latency, tool error rates, budget exhaustions. A redaction
-layer scrubs known secret values and configured patterns from spans, logs and the replay log.
+**Tracing (`observe`).** `tracing` spans for `run → step → {model_call, exec → {mcp_call,
+sub_agent, egress_request}}`, with run/step/session ids. OpenTelemetry export using the GenAI
+semantic conventions for model calls. Metrics: steps, tokens, cost, sandbox start latency, exec
+errors, bridge errors, budget exhaustions. A redaction layer scrubs secret values and patterns
+from spans, logs and the replay log.
 
-**Retries.** In `models`: exponential backoff with full jitter, honours `Retry-After`, classifies
-errors (rate limit, overload, timeout, 5xx = retryable; 4xx, content-policy = not), with a
-per-call and per-run retry budget. Tools retry only if `idempotent`. Sandbox creation retries
-on transient backend errors, then falls back to a fresh warm-pool slot. Code execution is never
-retried automatically: the error goes back to the model as an observation.
+**Retries.** Model calls: exponential backoff with full jitter, `Retry-After`, error
+classification, per-call and per-run retry budget. Sandbox creation: retry transient backend
+errors, then fall back to a fresh warm-pool slot. Code execution is never retried by the
+framework: the error is the observation, and the model decides. MCP bridge: retries only for
+tools the server marks idempotent / read-only.
 
-**Budgets.** Max steps, tokens, cost, wall clock per run; per-exec timeout; per-tool quotas.
-Exhaustion ends the run with `BudgetExceeded` and a partial transcript, never a panic.
+**Budgets.** Steps, tokens, cost, wall clock per run; per-exec timeout; per-bridge quotas;
+sub-agent budgets carved from the parent. Exhaustion ends the run with `BudgetExceeded` and a
+partial transcript.
 
-**Cancellation.** A `tokio_util::sync::CancellationToken` flows from `Agent::run` through model
-streaming, tool calls and the sandbox session. On cancel: abort the model stream, send `Cancel`
-to the guest (which interrupts the Python interpreter), wait a short grace period, then
-force-kill the sandbox. Sessions also have a `Drop` guard that schedules teardown, and the reaper
-catches anything a crash leaves behind.
+**Cancellation.** A `CancellationToken` flows from `Agent::run` through model streaming, the
+session and all bridges and child agents. On cancel: abort the stream, send `Cancel` (the shim
+interrupts the interpreter), wait a short grace, force-kill. `Drop` guards schedule teardown; the
+reaper catches what a crash leaves behind.
 
-**Replay log.** Append-only JSONL per run (one event per line, schema-versioned): run config
-(with secrets redacted), every model request and response, every exec's code and result, every
-tool call and result, timings and usage. Two modes:
+**Replay log.** Append-only JSONL per run, schema-versioned: config (redacted), image and bundle
+hashes, every model request/response, every exec's code and output, every MCP call/result,
+sub-agent result and egress request/response. Replay mode feeds recorded model responses and
+exec results back in order, re-runs the loop deterministically with no model, sandbox or network,
+and flags the first divergence by hashing the prompt it would send. Used for debugging, bug
+reports and offline CI.
 
-- *Record*: always on in production (sampling configurable).
-- *Replay*: a `ReplayModel`, `ReplaySandbox` and `ReplayTools` feed recorded responses back
-  in order. The loop re-runs deterministically and flags the first divergence (by hashing the
-  prompt it would send). Used for debugging, bug reports and CI regression tests with no network.
+**Evals (`eval`).** JSONL datasets of tasks with expected answers or scorer config. Scorers:
+exact/normalised, regex, numeric tolerance, custom Rust fn, LLM-as-judge through `Model`.
+Bounded-concurrency runner on any backend, replay log per task, report of pass rate, cost,
+tokens, latency and steps, diffed against a stored baseline. CI runs from replay logs; a
+scheduled job runs live.
 
-**Evals (`eval`).** A dataset is a JSONL of tasks with expected answers or scorer config. Scorers:
-exact/normalised match, regex, numeric tolerance, custom Rust fn, LLM-as-judge (via the same
-`Model` trait). The runner executes tasks with bounded concurrency on any backend, records a
-replay log per task, and reports pass rate, cost, tokens, latency and step counts, with a diff
-against a stored baseline. CI runs the suite from replay logs (fast, free, deterministic); a
-scheduled job runs it live against real models.
-
-**Configuration.** Everything is set through typed builders; the CLI and services can load the
-same structures from a TOML file. Secrets come from env or a `SecretProvider` trait, never from
-the config file.
+**Configuration.** Typed builders; the CLI loads the same structures from TOML. Secrets come from
+env or a `SecretProvider` trait, never from config files.
 
 ## 9. Testing strategy
 
-- Unit tests per crate; `testkit` fake model + fake sandbox make the loop testable in-process.
-- `protocol`: property tests and a fuzz target (`cargo fuzz`) on the frame decoder.
-- `sandbox` conformance suite run against every backend in CI (Docker on every PR; gVisor and
-  Firecracker on a self-hosted KVM runner, nightly at first).
-- Replay-based end-to-end tests of whole runs.
-- Eval suite as the top-level quality gate.
+- Unit tests per crate; `testkit` fake model and fake sandbox for in-process loop tests.
+- `protocol`: property tests and a `cargo fuzz` target on the frame decoder.
+- `mcp`: golden tests for schema → Python generation.
+- Conformance suite against every backend (Docker on every PR; gVisor and Firecracker on a KVM
+  runner, nightly at first).
+- Replay-based end-to-end tests; the eval suite as the top-level gate.
 
 ## 10. Milestones
 
 | | Scope | Done when |
 |---|---|---|
-| M0 | Workspace skeleton, `protocol`, `testkit`, CI (fmt, clippy, deny, audit, tests) | Fake run completes end-to-end in tests |
-| M1 | `core` loop, `tools` + `#[tool]`, one model adapter, `guest` shim + Python image, `sandbox-oci` | `rusty-agent run "…"` solves a simple task in Docker with a host-side tool |
-| M2 | Hardening defaults, conformance suite incl. hostile tests, tracing/OTel, retries, budgets, cancellation, replay log | Conformance passes on Docker; a run replays offline |
-| M3 | `sandbox-gvisor` | Conformance passes on gVisor |
-| M4 | `sandbox-firecracker` with jailer, vsock, snapshot warm pool | Conformance passes on Firecracker; warm start measured |
-| M5 | `eval` crate, sub-agents as tools, approval hooks, egress proxy | Eval report + baseline diff in CI |
+| M0 | Workspace skeleton, `protocol`, `testkit`, CI | A fake run completes end-to-end in tests |
+| M1 | `core` loop with code extraction, one model adapter, `guest` shim + Python image, `tools` packaging, `sandbox-docker` | `rusty-agent run "…"` solves a task in Docker using a sandbox-side tool package |
+| M2 | Hardening defaults, conformance suite, tracing, retries, budgets, cancellation, replay log | Conformance passes on Docker; a run replays offline |
+| M3 | `mcp` code mode, `egress` proxy with credential injection | Model code calls a real MCP server and a keyed HTTP API with no secret in the guest |
+| M4 | `sandbox-gvisor`, `sandbox-firecracker` with snapshot warm pool | Conformance passes on both; warm start measured |
+| M5 | `eval`, sub-agents, approval hooks | Eval report + baseline diff in CI |
 
 ## 11. Open questions
 
-1. **License.** The repo is CC0. Rust libraries are usually MIT OR Apache-2.0 (Apache adds a
-   patent grant). Decide before the first external contribution.
-2. **First model provider(s)** for M1: Anthropic, an OpenAI-compatible endpoint (covers vLLM,
-   Ollama, many hosts), or Hugging Face Inference to mirror smolagents.
-3. **Guest image contents.** Which Python version and which packages ship in the default image
-   (numpy/pandas?), given there's no network by default.
-4. **Host platforms.** Firecracker needs Linux + KVM; confirm macOS is a dev-only target
-   (Docker backend).
-5. **Session reuse.** Is one sandbox per run enough, or do we need long-lived sessions shared by
-   several runs (e.g. a chat), which changes the warm-pool and cleanup story?
-6. **Wire encoding.** Start with JSON frames, or go straight to CBOR.
+1. **First model provider** for M1: Anthropic, an OpenAI-compatible endpoint (covers vLLM,
+   Ollama and many hosts), or Hugging Face Inference to mirror smolagents.
+2. **Default guest image.** Python version and which packages ship by default (numpy, pandas?).
+3. **Host platforms.** Confirm macOS is dev-only (Docker backend); Firecracker needs Linux + KVM.
+4. **Session reuse.** One sandbox per run, or long-lived sessions shared across runs (a chat)?
+5. **TLS interception in the egress proxy.** Acceptable for injected domains, or require
+   services that accept a host-side signed token instead?
+6. **Wire encoding.** JSON frames first, or straight to CBOR.
 
 ## References
 
-- smolagents secure code execution guide: https://huggingface.co/docs/smolagents/main/tutorials/secure_code_execution
+- smolagents secure code execution: https://huggingface.co/docs/smolagents/main/tutorials/secure_code_execution
 - Firecracker: https://github.com/firecracker-microvm/firecracker
-- AWS bulletin 2026-003 (CVE-2026-1386, Firecracker jailer): https://aws.amazon.com/security/security-bulletins/2026-003-AWS
-- bollard (Docker API client for Rust): https://docs.rs/crate/bollard/0.21.1
+- AWS bulletin 2026-003 (CVE-2026-1386): https://aws.amazon.com/security/security-bulletins/2026-003-AWS
+- bollard: https://docs.rs/crate/bollard/0.21.1
 - gVisor: https://gvisor.dev
