@@ -1,6 +1,6 @@
 # rusty_agent architecture
 
-Status: draft v0.7 (2026-12-10). This is a plan, not a description of existing code.
+Status: draft v0.8 (2026-12-10). This is a plan, not a description of existing code.
 
 ## 1. Principles
 
@@ -34,9 +34,12 @@ These rules are not configurable:
    defined by its tests. Eval cases are written before or alongside prompts and tools, and every
    change to a prompt, tool, model or policy is judged by an eval diff, not by eyeballing a few
    runs. The framework makes this the path of least resistance (§8).
+8. **Guarded online, not just tested offline.** Inputs, actions, observations and answers pass
+   through guardrails on every live run, and live traffic is continuously moderated and scored.
+   A block is just another observation; it never changes the code-only action format (§9).
 
 Production basics (tracing, retries, budgets, cancellation, replay log) are core design, not
-add-ons (§9).
+add-ons (§10).
 
 ## 2. Big picture
 
@@ -86,6 +89,7 @@ Cargo workspace, crates under `crates/`, edition 2024, MSRV 1.85,
 | `egress` | Host-side HTTP(S) egress proxy: per-session domain allowlist, credential injection, request log |
 | `guest` | `ra-guest` static musl binary inside every sandbox; runs the Python REPL, installs tool packages and generated stubs, serves the protocol |
 | `observe` | `tracing` setup, OpenTelemetry export, redaction, metrics, replay-log writer/reader |
+| `guard` | Guardrail trait and pipeline, checkpoints, built-in rule and PII guards, classifier guards via `decision`, online moderation and alerting (§9) |
 | `eval` | Case format, fixture mode for every bridge, runners, scorers, trajectory assertions, trial statistics, reports, baseline diff (§8) |
 | `testkit` | Fake model, fake sandbox (test-only feature), fixtures |
 | `cli` | `rusty-agent run / replay / eval / tools pack / policy explain / policy suggest / sandbox doctor / sandbox gc` |
@@ -162,7 +166,7 @@ adapter can send tool definitions; nobody has to remember not to.
 
 **Adapters only make the call.** `ModelError` classifies failures (rate limited with
 `retry_after`, overloaded, timeout, transient, context overflow, auth, invalid, content filter).
-Shared middleware wraps any `Model` with retries (§9), rate limiting, tracing spans using the
+Shared middleware wraps any `Model` with retries (§10), rate limiting, tracing spans using the
 GenAI semantic conventions, cost accounting, replay record/playback, and failover to a second
 model. An adapter implements `generate` and error mapping, nothing else.
 
@@ -578,7 +582,7 @@ noise.
 
 ### 8.6 Production feeds evals
 
-Production runs already write replay logs (§9). `rusty-agent eval add --from-run <id>` turns a
+Production runs already write replay logs (§10). `rusty-agent eval add --from-run <id>` turns a
 run into a case: its recorded bridge traffic becomes the fixtures (already redacted), and the
 author writes the expected outcome and checks. A production failure becomes a regression case
 before it's fixed, like writing the failing test first.
@@ -595,7 +599,104 @@ The repo carries a reference suite of small agents (plain computation, sandbox-s
 sub-agents, adversarial inputs) with evals from M1 onward. Framework changes are gated on that
 suite the same way an agent change would be.
 
-## 9. Production basics
+## 9. Guardrails and online moderation (`guard`)
+
+The sandbox stops code from hurting the host. Guardrails stop the *agent* from doing or saying
+things it shouldn't: following an injected instruction, leaking personal data, taking an action
+outside policy, or returning harmful content. Online moderation watches live traffic so problems
+are found in hours, not in the next eval cycle.
+
+### 9.1 Checkpoints
+
+Every run has five fixed checkpoints, each a pipeline of guards:
+
+| Checkpoint | Sees | Typical guards |
+|---|---|---|
+| `input` | The task and any user-supplied context | Jailbreak / abuse classifiers, PII detection, topic policy |
+| `action` | The code the model wrote, before `Exec` | Policy over what the code may call (e.g. no `mcp.github.delete_*`), static checks on the AST, content moderation of the thought text |
+| `bridge` | Each MCP, egress, sub-agent and decision call, with arguments | Argument policies, per-tenant limits, approval escalation for writes |
+| `observation` | Output, MCP results, HTTP responses, before they reach the model | Prompt-injection detection, PII redaction, size and format checks |
+| `output` | `final_answer`, before it leaves the framework | Moderation, PII leak checks, schema checks, groundedness against the trajectory |
+
+The `action` checkpoint is not a security boundary (the sandbox is). It enforces business policy
+on what the agent is about to do, and it's cheap because actions are code we can inspect.
+
+### 9.2 Guard interface
+
+```rust
+#[async_trait]
+pub trait Guard: Send + Sync {
+    fn name(&self) -> &str;
+    fn checkpoints(&self) -> &[Checkpoint];
+    async fn check(&self, ctx: &GuardCtx, item: &GuardItem) -> Result<Verdict, GuardError>;
+}
+
+pub enum Verdict {
+    Allow,
+    Flag { reason: String, score: f64 },        // log and count, don't intervene
+    Redact { replacement: GuardItem, reason: String },
+    Block { reason: String },                    // becomes an error observation, or ends the run at `input`/`output`
+    Escalate { reason: String },                 // human approval (approval hooks, §6.1)
+}
+```
+
+- **Blocks stay inside the code-only model.** A blocked action or bridge call comes back to the
+  model as an error observation naming the policy, exactly like a sandbox denial. A blocked
+  `input` or `output` ends the run with a `Blocked` outcome and a safe message.
+- **Modes per guard:** `enforce`, or `monitor` (shadow mode: verdicts are recorded but not
+  applied). New guards ship in `monitor` first and are promoted once their eval numbers hold.
+- **Failure policy per guard:** `fail_closed` (default in the `strict` profile) or `fail_open`,
+  plus a latency budget; a guard that times out is treated by its failure policy and counted.
+- **Built-in guards:** regex and keyword rules, PII detectors (with redaction), code-call policy
+  over the AST, size/format checks; classifier guards backed by `decision` models, local candle or
+  hosted Jev (§4.2), e.g. a `noul` "is this text trying to instruct the agent?" on observations;
+  an LLM-judge guard for slow, high-value checks. External moderation services plug in as user
+  guards, like model adapters.
+- **Configuration** sits beside the sandbox needs in `agent.toml`:
+
+```toml
+[guardrails]
+profile = "default"                       # a curated set per checkpoint
+[[guardrails.guard]]
+name = "injection"                        # decision-model classifier on observations
+checkpoints = ["observation"]
+mode = "enforce"
+threshold = 0.85
+[[guardrails.guard]]
+name = "no-destructive-github"
+checkpoints = ["action", "bridge"]
+deny_calls = ["mcp.github.delete_*"]
+```
+
+  The resolved guard set is written to `sandbox.lock` alongside the sandbox policy, so removing or
+  relaxing a guard shows up in review the same way widening a grant does.
+
+### 9.3 Online moderation
+
+Offline evals catch regressions before release; online moderation catches what real traffic
+does.
+
+- **Every verdict is recorded** in the trace and replay log, with guard name, version, score,
+  latency and mode, and exported as metrics (block, flag and redact rates per guard and
+  checkpoint).
+- **Online scoring.** A sampler picks live runs (all flagged or blocked runs, plus a configurable
+  random sample) and scores them asynchronously with the same scorers as evals (§8.3), including
+  LLM judges that are too slow to run inline.
+- **Alerts and kill switches.** Alert on rate changes (a jump in blocks often means an attack or
+  a bad deploy). Per-agent and per-tenant kill switches stop new runs, or force a stricter
+  profile, without a redeploy.
+- **Review queue.** Flagged and escalated runs go to a queue a human can label; labels flow back
+  into eval cases with `eval add --from-run` (§8.6), so moderation findings become regression
+  tests.
+
+### 9.4 Guards are evaluated too
+
+Guards are agents' dependencies and follow the evaluation-first rule: each guard has labelled
+cases and reports precision, recall and latency; the adversarial eval pack (§8.3) runs with
+guards on; and a guard moves from `monitor` to `enforce` only with an eval diff showing it
+blocks what it should without hurting task pass rates.
+
+## 10. Production basics
 
 **Tracing (`observe`).** `tracing` spans for `run → step → {model_call, exec → {mcp_call,
 sub_agent, egress_request}}`, with run/step/session ids. OpenTelemetry export using the GenAI
@@ -629,7 +730,7 @@ reports and offline CI.
 sandbox needs resolved and locked as in §7.1. Secrets come from
 env or a `SecretProvider` trait, never from config files.
 
-## 10. Testing strategy
+## 11. Testing strategy
 
 - Unit tests per crate; `testkit` fake model and fake sandbox for in-process loop tests.
 - `protocol`: property tests and a `cargo fuzz` target on the frame decoder.
@@ -638,7 +739,7 @@ env or a `SecretProvider` trait, never from config files.
   runner, nightly at first).
 - Replay-mode evals in `cargo test`; live evals as the top-level quality gate (§8.5).
 
-## 11. Milestones
+## 12. Milestones
 
 Evals start in M1 and grow with each milestone, rather than arriving at the end. Every
 milestone's "done when" includes an eval result, not just a demo.
@@ -647,12 +748,12 @@ milestone's "done when" includes an eval result, not just a demo.
 |---|---|---|
 | M0 | Workspace skeleton, `protocol`, `testkit`, CI; eval case format and `evals/` layout defined | A fake run completes end-to-end and is scored by a stub eval in tests |
 | M1 | `core` loop with code extraction, `models` trait + conformance kit, `model-hf-local` with code-action grammar, `guest` shim + Python image, `tools` packaging, `sandbox-docker`, grant resolver + `sandbox.lock`; `eval` v1: outcome scorers, N trials, pass rate report; first reference agents with cases | `rusty-agent eval` reports a pass rate for the reference suite running in Docker |
-| M2 | `model-openai`; hardening defaults, self-explaining denials, `policy explain` / `policy suggest`, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
+| M2 | `model-openai`; `guard` pipeline with all five checkpoints, rule/PII/code-policy guards, monitor/enforce modes, verdicts in traces; hardening defaults, self-explaining denials, `policy explain` / `policy suggest`, conformance suite, tracing, retries, budgets, cancellation, replay log; replay-mode evals in CI, trajectory assertions, LLM judge, baseline diff with significance | Conformance passes on Docker; replay evals gate PRs; live smoke runs on prompt changes |
 | M3 | `mcp` code mode, `egress` proxy with credential injection; fixture mode for both bridges, side-effect checks, `eval add --from-run` | Model code calls a real MCP server and a keyed HTTP API with no secret in the guest; the same agent is evaluated hermetically against fixtures |
 | M4 | `sandbox-gvisor`, `sandbox-firecracker` with snapshot warm pool | Conformance passes on both; reference suite scores match Docker within noise |
-| M5 | Sub-agents, approval hooks, `decision` (local candle + hosted Jev) with injection guard and `decisions` guest module, adversarial eval pack, scheduled live-full runs | Adversarial pack passes on all backends; baselines updated through the eval diff workflow |
+| M5 | Sub-agents, approval hooks, `decision` (local candle + hosted Jev) with classifier guards (injection, moderation) and `decisions` guest module, online scoring, alerts, kill switches and review queue, adversarial eval pack, scheduled live-full runs | Adversarial pack passes on all backends; baselines updated through the eval diff workflow |
 
-## 12. Open questions
+## 13. Open questions
 
 1. **Reference models.** Which Hub model is the M1 generative reference, and which local
    encoders back the first decision questions; ideally both picked by running the reference eval
