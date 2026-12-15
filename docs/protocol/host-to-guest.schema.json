@@ -1,0 +1,428 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HostMessage",
+  "description": "Messages the host sends to the guest.",
+  "oneOf": [
+    {
+      "description": "First message on every session. The guest answers `Ready` or\n`Incompatible`.",
+      "type": "object",
+      "properties": {
+        "encodings": {
+          "description": "Encodings the host accepts, in order of preference.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Encoding"
+          }
+        },
+        "limits": {
+          "description": "Limits the host will enforce.",
+          "$ref": "#/$defs/WireLimits"
+        },
+        "session_id": {
+          "description": "Opaque session label, for the guest's logs.",
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "hello"
+        },
+        "versions": {
+          "description": "Versions the host speaks.",
+          "$ref": "#/$defs/VersionRange"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "versions",
+        "encodings",
+        "session_id",
+        "limits"
+      ]
+    },
+    {
+      "description": "Install tool bundles and generated stub modules before any `Exec`.",
+      "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Content-addressed tool bundles, already mounted read-only in the\nguest. The guest verifies each hash before importing.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BundleRef"
+          }
+        },
+        "stubs": {
+          "description": "Generated Python modules (MCP servers, sub-agents, decisions).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StubModule"
+          }
+        },
+        "type": {
+          "type": "string",
+          "const": "install"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "bundles",
+        "stubs"
+      ]
+    },
+    {
+      "description": "Run model-written code in the persistent interpreter.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Python source.",
+          "type": "string"
+        },
+        "exec_id": {
+          "description": "Host-chosen id, strictly increasing.",
+          "$ref": "#/$defs/ExecId"
+        },
+        "timeout_ms": {
+          "description": "Wall-clock limit for this execution, in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "exec"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "exec_id",
+        "code",
+        "timeout_ms"
+      ]
+    },
+    {
+      "description": "Answer to an `McpCall`.",
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "description": "The call being answered.",
+          "$ref": "#/$defs/CallId"
+        },
+        "outcome": {
+          "description": "What happened.",
+          "$ref": "#/$defs/CallOutcome"
+        },
+        "type": {
+          "type": "string",
+          "const": "mcp_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "call_id",
+        "outcome"
+      ]
+    },
+    {
+      "description": "Answer to a `SubAgentCall`.",
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "description": "The call being answered.",
+          "$ref": "#/$defs/CallId"
+        },
+        "outcome": {
+          "description": "What happened.",
+          "$ref": "#/$defs/CallOutcome"
+        },
+        "type": {
+          "type": "string",
+          "const": "sub_agent_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "call_id",
+        "outcome"
+      ]
+    },
+    {
+      "description": "Answer to a `DecisionCall`.",
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "description": "The call being answered.",
+          "$ref": "#/$defs/CallId"
+        },
+        "outcome": {
+          "description": "What happened.",
+          "$ref": "#/$defs/CallOutcome"
+        },
+        "type": {
+          "type": "string",
+          "const": "decision_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "call_id",
+        "outcome"
+      ]
+    },
+    {
+      "description": "Interrupt a running execution. The guest still sends `ExecDone`.",
+      "type": "object",
+      "properties": {
+        "exec_id": {
+          "description": "Execution to interrupt.",
+          "$ref": "#/$defs/ExecId"
+        },
+        "type": {
+          "type": "string",
+          "const": "cancel"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "exec_id"
+      ]
+    },
+    {
+      "description": "Stop the guest. The host force-kills the sandbox after the grace\nperiod.",
+      "type": "object",
+      "properties": {
+        "grace_ms": {
+          "description": "How long the guest has to exit, in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "shutdown"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "grace_ms"
+      ]
+    }
+  ],
+  "$defs": {
+    "BridgeError": {
+      "description": "Why a bridge call failed.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Machine-readable category.",
+          "$ref": "#/$defs/BridgeErrorCode"
+        },
+        "message": {
+          "description": "Human-readable detail, safe to show the model.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "BridgeErrorCode": {
+      "description": "Categories of bridge failure.",
+      "oneOf": [
+        {
+          "description": "Arguments failed validation.",
+          "type": "string",
+          "const": "invalid_arguments"
+        },
+        {
+          "description": "Policy forbids the call; the message names the missing grant.",
+          "type": "string",
+          "const": "denied"
+        },
+        {
+          "description": "No such server, tool, agent or question.",
+          "type": "string",
+          "const": "not_found"
+        },
+        {
+          "description": "A quota or budget is exhausted.",
+          "type": "string",
+          "const": "limit_exceeded"
+        },
+        {
+          "description": "The upstream service failed.",
+          "type": "string",
+          "const": "upstream"
+        },
+        {
+          "description": "The execution was cancelled while the call was in flight.",
+          "type": "string",
+          "const": "cancelled"
+        }
+      ]
+    },
+    "BundleRef": {
+      "description": "A tool bundle the guest must install, identified by content hash.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Package name, a Python identifier.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the bundle archive.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Package version.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "sha256"
+      ]
+    },
+    "CallId": {
+      "description": "Identifies one bridge call within a session. Chosen by the guest,\nstrictly increasing.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "CallOutcome": {
+      "description": "Result of a bridge call, as returned to the guest.",
+      "oneOf": [
+        {
+          "description": "The call succeeded.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "ok"
+            },
+            "value": {
+              "description": "Returned value."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "value"
+          ]
+        },
+        {
+          "description": "The call failed. The guest raises this as a Python exception.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "description": "Why.",
+              "$ref": "#/$defs/BridgeError"
+            },
+            "status": {
+              "type": "string",
+              "const": "err"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "error"
+          ]
+        }
+      ]
+    },
+    "Encoding": {
+      "description": "Body encoding. Only JSON exists today; CBOR may follow behind the\nhandshake.",
+      "oneOf": [
+        {
+          "description": "UTF-8 JSON.",
+          "type": "string",
+          "const": "json"
+        }
+      ]
+    },
+    "ExecId": {
+      "description": "Identifies one `Exec` within a session. Chosen by the host, strictly\nincreasing.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "StubModule": {
+      "description": "A generated Python module to install.",
+      "type": "object",
+      "properties": {
+        "module": {
+          "description": "Dotted module path, for example `mcp.github`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Python source.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "module",
+        "source"
+      ]
+    },
+    "VersionRange": {
+      "description": "An inclusive range of protocol versions.",
+      "type": "object",
+      "properties": {
+        "max": {
+          "description": "Newest supported version.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "min": {
+          "description": "Oldest supported version.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "min",
+        "max"
+      ]
+    },
+    "WireLimits": {
+      "description": "Limits the host enforces, announced in `Hello` so the guest can stay\ninside them.",
+      "type": "object",
+      "properties": {
+        "max_frame_bytes": {
+          "description": "Largest frame body either side may send.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_pending_calls": {
+          "description": "Most bridge calls the guest may have outstanding at once.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_frame_bytes",
+        "max_pending_calls"
+      ]
+    }
+  }
+}

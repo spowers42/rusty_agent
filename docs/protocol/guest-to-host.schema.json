@@ -1,0 +1,439 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GuestMessage",
+  "description": "Messages the guest sends to the host. The host treats all of them as\nhostile input.",
+  "oneOf": [
+    {
+      "description": "Handshake accepted.",
+      "type": "object",
+      "properties": {
+        "encoding": {
+          "description": "Chosen encoding, one the host offered.",
+          "$ref": "#/$defs/Encoding"
+        },
+        "guest": {
+          "description": "Guest build information.",
+          "$ref": "#/$defs/GuestInfo"
+        },
+        "type": {
+          "type": "string",
+          "const": "ready"
+        },
+        "version": {
+          "description": "Chosen version, inside the host's range.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "version",
+        "encoding",
+        "guest"
+      ]
+    },
+    {
+      "description": "Handshake refused. The guest exits after sending this.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "description": "Human-readable reason.",
+          "type": "string"
+        },
+        "supported": {
+          "description": "Versions the guest speaks.",
+          "$ref": "#/$defs/VersionRange"
+        },
+        "type": {
+          "type": "string",
+          "const": "incompatible"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "supported",
+        "reason"
+      ]
+    },
+    {
+      "description": "Result of `Install`.",
+      "type": "object",
+      "properties": {
+        "error": {
+          "description": "Set when installation failed; the session is then unusable.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuestError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "install_done"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "A chunk of output from the running execution.",
+      "type": "object",
+      "properties": {
+        "chunk": {
+          "description": "UTF-8 text; the guest replaces invalid bytes.",
+          "type": "string"
+        },
+        "exec_id": {
+          "description": "Execution that produced it.",
+          "$ref": "#/$defs/ExecId"
+        },
+        "stream": {
+          "description": "Which stream.",
+          "$ref": "#/$defs/Stream"
+        },
+        "type": {
+          "type": "string",
+          "const": "output"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "exec_id",
+        "stream",
+        "chunk"
+      ]
+    },
+    {
+      "description": "Code in the guest called an MCP tool through a generated stub.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Arguments, validated by the host against the tool's schema.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "call_id": {
+          "description": "Guest-chosen id, strictly increasing.",
+          "$ref": "#/$defs/CallId"
+        },
+        "exec_id": {
+          "description": "Execution the call belongs to.",
+          "$ref": "#/$defs/ExecId"
+        },
+        "server": {
+          "description": "Configured MCP server name.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "Tool name on that server.",
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "mcp_call"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "call_id",
+        "exec_id",
+        "server",
+        "tool",
+        "args"
+      ]
+    },
+    {
+      "description": "Code in the guest called a sub-agent.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "Configured sub-agent name.",
+          "type": "string"
+        },
+        "call_id": {
+          "description": "Guest-chosen id, strictly increasing.",
+          "$ref": "#/$defs/CallId"
+        },
+        "exec_id": {
+          "description": "Execution the call belongs to.",
+          "$ref": "#/$defs/ExecId"
+        },
+        "kwargs": {
+          "description": "Extra keyword arguments.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "task": {
+          "description": "Task text.",
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "sub_agent_call"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "call_id",
+        "exec_id",
+        "agent",
+        "task",
+        "kwargs"
+      ]
+    },
+    {
+      "description": "Code in the guest asked a decision model a question.",
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "description": "Guest-chosen id, strictly increasing.",
+          "$ref": "#/$defs/CallId"
+        },
+        "exec_id": {
+          "description": "Execution the call belongs to.",
+          "$ref": "#/$defs/ExecId"
+        },
+        "request": {
+          "description": "Decision request, validated by the host's decision layer."
+        },
+        "type": {
+          "type": "string",
+          "const": "decision_call"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "call_id",
+        "exec_id",
+        "request"
+      ]
+    },
+    {
+      "description": "An execution finished.",
+      "type": "object",
+      "properties": {
+        "error": {
+          "description": "Error details when `status` is not `ok`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuestError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exec_id": {
+          "description": "Execution that finished.",
+          "$ref": "#/$defs/ExecId"
+        },
+        "final_answer": {
+          "description": "Set if `final_answer(...)` was called, even with `None`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FinalAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "description": "How it ended.",
+          "$ref": "#/$defs/ExecStatus"
+        },
+        "type": {
+          "type": "string",
+          "const": "exec_done"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "exec_id",
+        "status"
+      ]
+    },
+    {
+      "description": "Liveness signal, sent periodically while the guest is up.",
+      "type": "object",
+      "properties": {
+        "seq": {
+          "description": "Strictly increasing counter.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "heartbeat"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "seq"
+      ]
+    }
+  ],
+  "$defs": {
+    "CallId": {
+      "description": "Identifies one bridge call within a session. Chosen by the guest,\nstrictly increasing.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "Encoding": {
+      "description": "Body encoding. Only JSON exists today; CBOR may follow behind the\nhandshake.",
+      "oneOf": [
+        {
+          "description": "UTF-8 JSON.",
+          "type": "string",
+          "const": "json"
+        }
+      ]
+    },
+    "ExecId": {
+      "description": "Identifies one `Exec` within a session. Chosen by the host, strictly\nincreasing.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ExecStatus": {
+      "description": "How an execution ended.",
+      "oneOf": [
+        {
+          "description": "Ran to completion.",
+          "type": "string",
+          "const": "ok"
+        },
+        {
+          "description": "Raised an exception, or failed to parse.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Hit its `timeout_ms`.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "Stopped by `Cancel`.",
+          "type": "string",
+          "const": "cancelled"
+        }
+      ]
+    },
+    "FinalAnswer": {
+      "description": "The value code passed to `final_answer(...)`.\n\nWrapped so that `final_answer(None)` (`{\"value\": null}`) stays distinct\nfrom never calling it (`null`).",
+      "type": "object",
+      "properties": {
+        "value": {
+          "description": "The answer, as JSON."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "value"
+      ]
+    },
+    "GuestError": {
+      "description": "An error raised in the guest, reported back to the model as an\nobservation.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Exception type, for example `SyntaxError`.",
+          "type": "string"
+        },
+        "message": {
+          "description": "Exception message.",
+          "type": "string"
+        },
+        "traceback": {
+          "description": "Formatted traceback, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "message"
+      ]
+    },
+    "GuestInfo": {
+      "description": "Guest build information reported in `Ready`.",
+      "type": "object",
+      "properties": {
+        "runtime": {
+          "description": "Interpreter, for example `cpython-3.12.8`.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Shim version.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "runtime"
+      ]
+    },
+    "Stream": {
+      "description": "Output stream.",
+      "oneOf": [
+        {
+          "description": "Standard output.",
+          "type": "string",
+          "const": "stdout"
+        },
+        {
+          "description": "Standard error.",
+          "type": "string",
+          "const": "stderr"
+        }
+      ]
+    },
+    "VersionRange": {
+      "description": "An inclusive range of protocol versions.",
+      "type": "object",
+      "properties": {
+        "max": {
+          "description": "Newest supported version.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "min": {
+          "description": "Oldest supported version.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "min",
+        "max"
+      ]
+    }
+  }
+}

@@ -1,0 +1,48 @@
+//! Message ↔ frame encoding.
+
+use serde::{Serialize, de::DeserializeOwned};
+use thiserror::Error;
+
+use crate::frame::{FrameError, encode_frame};
+
+/// Failure to encode or decode a message.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum CodecError {
+    /// The frame itself was bad.
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    /// The body was not a valid message.
+    #[error("malformed message: {0}")]
+    Malformed(String),
+}
+
+/// Serialize `msg` as JSON and wrap it in a frame.
+///
+/// # Errors
+///
+/// [`CodecError::Frame`] if the encoded body exceeds `max_frame_bytes`.
+pub fn encode<M: Serialize>(msg: &M, max_frame_bytes: u32) -> Result<Vec<u8>, CodecError> {
+    let body = encode_body(msg)?;
+    Ok(encode_frame(&body, max_frame_bytes)?)
+}
+
+/// Serialize `msg` as a JSON frame body, without the header.
+///
+/// # Errors
+///
+/// [`CodecError::Malformed`] if serialization fails, which for the types in
+/// this crate does not happen.
+pub fn encode_body<M: Serialize>(msg: &M) -> Result<Vec<u8>, CodecError> {
+    serde_json::to_vec(msg).map_err(|e| CodecError::Malformed(e.to_string()))
+}
+
+/// Parse a frame body as a message. Never panics; recursion depth is
+/// bounded by `serde_json`'s limit.
+///
+/// # Errors
+///
+/// [`CodecError::Malformed`] if the body is not valid JSON for `M`.
+pub fn decode<M: DeserializeOwned>(body: &[u8]) -> Result<M, CodecError> {
+    serde_json::from_slice(body).map_err(|e| CodecError::Malformed(e.to_string()))
+}
