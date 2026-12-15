@@ -4,7 +4,7 @@
 //! that names are short and drawn from a safe alphabet before they reach
 //! logs, policy lookups or file paths.
 
-use crate::message::{BundleRef, GuestMessage, HostMessage, StubModule};
+use crate::message::{BundleRef, ExecStatus, GuestMessage, HostMessage, StubModule};
 
 /// Longest identifier accepted (server, agent, package and module names).
 pub const MAX_IDENT_LEN: usize = 64;
@@ -96,6 +96,11 @@ impl GuestMessage {
                 check(is_identifier(agent), "agent", "must be a Python identifier")?;
                 check_kwargs(kwargs)
             }
+            Self::ExecDone { status, error, .. } => check(
+                (*status == ExecStatus::Ok) == error.is_none(),
+                "exec_done.error",
+                "must be set exactly when status is not ok",
+            ),
             Self::Incompatible { supported, .. } => {
                 check(supported.min <= supported.max, "supported", "min > max")
             }
@@ -206,6 +211,28 @@ mod tests {
         assert!(!is_module_path("mcp..github"));
         assert!(!is_module_path("../etc"));
         assert!(!is_module_path(""));
+    }
+
+    #[test]
+    fn exec_done_status_and_error_agree() {
+        let msg = |status, error: Option<crate::GuestError>| GuestMessage::ExecDone {
+            exec_id: crate::ExecId(1),
+            status,
+            final_answer: None,
+            error,
+        };
+        let err = || {
+            Some(crate::GuestError {
+                kind: "ValueError".into(),
+                message: String::new(),
+                traceback: None,
+            })
+        };
+        assert!(msg(ExecStatus::Ok, None).validate().is_ok());
+        assert!(msg(ExecStatus::Timeout, err()).validate().is_ok());
+        assert!(msg(ExecStatus::Ok, err()).validate().is_err());
+        assert!(msg(ExecStatus::Error, None).validate().is_err());
+        assert!(msg(ExecStatus::Cancelled, None).validate().is_err());
     }
 
     #[test]

@@ -56,7 +56,11 @@ the first violation (the caller then kills the sandbox):
   calls still pending at `exec_done` are abandoned and their answers refused;
 - server, agent and keyword names are Python identifiers, MCP tool names
   match `[A-Za-z0-9_.-]{1,128}`;
-- inbound frames are rate-limited (default 1000/s, burst 2000);
+- inbound frames are rate-limited by count (default 1000/s, burst 2000) and
+  by bytes (default 8 MiB/s);
+- `exec_done` carries `error` exactly when `status` is not `ok`;
+- decode errors are escaped and cut to 200 characters, so guest bytes cannot
+  forge or flood host logs;
 - output is capped per execution (default 1 MiB), cut on a UTF-8 boundary;
 - heartbeat sequence numbers strictly increase.
 

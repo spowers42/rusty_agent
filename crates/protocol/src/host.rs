@@ -134,8 +134,8 @@ pub enum Violation {
     /// A field failed validation.
     #[error(transparent)]
     Invalid(#[from] InvalidField),
-    /// The guest sent frames faster than allowed.
-    #[error("guest exceeded the frame rate limit")]
+    /// The guest sent frames or bytes faster than allowed.
+    #[error("guest exceeded the frame or byte rate limit")]
     RateLimited,
     /// A message arrived that the current state does not allow.
     #[error("unexpected {message} while {state}")]
@@ -234,6 +234,7 @@ pub struct HostSession {
     limits: Limits,
     state: State,
     rate: RateLimiter,
+    byte_rate: RateLimiter,
     next_exec: u64,
     last_call: Option<CallId>,
     pending: BTreeMap<CallId, BridgeKind>,
@@ -253,6 +254,11 @@ impl HostSession {
         limits.validate()?;
         Ok(Self {
             rate: RateLimiter::new(limits.max_frames_per_sec, limits.frame_burst, now),
+            byte_rate: RateLimiter::new(
+                limits.max_bytes_per_sec,
+                limits.max_bytes_per_sec.max(limits.max_frame_bytes),
+                now,
+            ),
             limits,
             state: State::New,
             next_exec: 1,
@@ -420,7 +426,9 @@ impl HostSession {
         if self.state == State::Closed {
             return Err(Violation::Closed);
         }
-        let result = if self.rate.try_acquire(now) {
+        let within_rate =
+            self.rate.try_acquire(now) && self.byte_rate.try_acquire_n(body.len() as u64, now);
+        let result = if within_rate {
             decode::<GuestMessage>(body)
                 .map_err(Violation::from)
                 .and_then(|msg| self.apply(msg))
@@ -900,6 +908,33 @@ mod tests {
         s.receive_frame(&ready, now).unwrap();
         s.receive_frame(&hb, now).unwrap();
         assert_eq!(s.receive_frame(&hb, now), Err(Violation::RateLimited));
+    }
+
+    #[test]
+    fn rate_limits_bytes() {
+        let now = Instant::now();
+        let mut s = HostSession::new(
+            Limits {
+                max_frame_bytes: 256,
+                max_bytes_per_sec: 256,
+                ..Limits::default()
+            },
+            now,
+        )
+        .unwrap();
+        s.hello("s").unwrap();
+        s.receive_frame(&crate::codec::encode_body(&ready()).unwrap(), now)
+            .unwrap();
+        // Frames are well under the frame-rate limit, so only bytes can stop them.
+        let mut result = Ok(GuestEvent::Heartbeat);
+        let mut seq = 0;
+        while result.is_ok() {
+            seq += 1;
+            assert!(seq < 256, "byte limit never applied");
+            let hb = crate::codec::encode_body(&GuestMessage::Heartbeat { seq }).unwrap();
+            result = s.receive_frame(&hb, now);
+        }
+        assert_eq!(result, Err(Violation::RateLimited));
     }
 
     #[test]

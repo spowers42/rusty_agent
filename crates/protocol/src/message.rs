@@ -218,7 +218,7 @@ pub enum GuestMessage {
         status: ExecStatus,
         /// Set if `final_answer(...)` was called, even with `None`.
         final_answer: Option<FinalAnswer>,
-        /// Error details when `status` is not `ok`.
+        /// Error details: set exactly when `status` is not `ok`.
         error: Option<GuestError>,
     },
     /// Liveness signal, sent periodically while the guest is up.

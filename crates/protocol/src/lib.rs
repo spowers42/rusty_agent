@@ -79,6 +79,9 @@ pub struct Limits {
     pub max_frames_per_sec: u32,
     /// Inbound frames allowed in a burst. Default 2000.
     pub frame_burst: u32,
+    /// Sustained inbound bytes per second. The burst is this or one
+    /// maximum-size frame, whichever is larger. Default 8 MiB/s.
+    pub max_bytes_per_sec: u32,
     /// Output bytes kept per execution; the rest is dropped. Default 1 MiB.
     pub max_output_bytes_per_exec: u64,
 }
@@ -90,6 +93,7 @@ impl Default for Limits {
             max_pending_calls: 16,
             max_frames_per_sec: 1000,
             frame_burst: 2000,
+            max_bytes_per_sec: 8 * 1024 * 1024,
             max_output_bytes_per_exec: 1024 * 1024,
         }
     }
@@ -110,7 +114,7 @@ impl Limits {
         if self.max_pending_calls == 0 {
             return Err(InvalidLimits("max_pending_calls must be greater than zero"));
         }
-        if self.max_frames_per_sec == 0 || self.frame_burst == 0 {
+        if self.max_frames_per_sec == 0 || self.frame_burst == 0 || self.max_bytes_per_sec == 0 {
             return Err(InvalidLimits(
                 "frame rate and burst must be greater than zero",
             ));

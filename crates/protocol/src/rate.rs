@@ -31,14 +31,20 @@ impl RateLimiter {
 
     /// Take one token if available.
     pub fn try_acquire(&mut self, now: Instant) -> bool {
+        self.try_acquire_n(1, now)
+    }
+
+    /// Take `n` tokens if all are available; take none otherwise.
+    pub fn try_acquire_n(&mut self, n: u64, now: Instant) -> bool {
+        let cost = u128::from(n) * SCALE;
         let elapsed_us = now.saturating_duration_since(self.last).as_micros();
         self.last = self.last.max(now);
         self.tokens = self.capacity.min(
             self.tokens
                 .saturating_add(elapsed_us.saturating_mul(self.rate_per_sec)),
         );
-        if self.tokens >= SCALE {
-            self.tokens -= SCALE;
+        if self.tokens >= cost {
+            self.tokens -= cost;
             true
         } else {
             false

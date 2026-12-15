@@ -226,7 +226,7 @@
       "type": "object",
       "properties": {
         "error": {
-          "description": "Error details when `status` is not `ok`.",
+          "description": "Error details: set exactly when `status` is not `ok`.",
           "anyOf": [
             {
               "$ref": "#/$defs/GuestError"
