@@ -6,6 +6,7 @@ members = [
     "crates/models",
     "crates/sandbox",
     "crates/sandbox-docker",
+    "crates/protocol",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ rusty-agent-tools = { path = "crates/tools" }
 rusty-agent-models = { path = "crates/models" }
 rusty-agent-sandbox = { path = "crates/sandbox" }
 rusty-agent-sandbox-docker = { path = "crates/sandbox-docker" }
+rusty-agent-protocol = { path = "crates/protocol" }
 
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }

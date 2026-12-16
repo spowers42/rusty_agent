@@ -71,6 +71,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-agent-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "rusty-agent-sandbox"
 version = "0.1.0"
 dependencies = [
