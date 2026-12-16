@@ -404,6 +404,9 @@ the version handshake. Mismatched versions fail closed.
   `ExecDone { status, final_answer?, error? }`, `Heartbeat`.
 
 Egress HTTP is multiplexed separately (its own vsock port or socket), not over this channel.
+The handshake also has `Incompatible` (guest refuses, then exits) and `Install` is acknowledged
+by `InstallDone`. Bundles are named by SHA-256 and mounted read-only rather than sent inline.
+The generated message reference is in [`docs/protocol/`](protocol/README.md).
 The host treats every guest frame as hostile: size limits, schema validation, rate limits, no
 panics on bad input.
 
