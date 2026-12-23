@@ -1,0 +1,21 @@
+[package]
+name = "rusty-agent-eval"
+description = "Evaluation harness for rusty_agent: case format, scorers, trial runner and reports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusty-agent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rusty-agent-testkit.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

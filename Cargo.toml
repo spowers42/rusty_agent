@@ -8,6 +8,7 @@ members = [
     "crates/sandbox-docker",
     "crates/protocol",
     "crates/testkit",
+    "crates/eval",
 ]
 # Needs nightly and libFuzzer; built by the fuzz CI job only.
 exclude = ["crates/protocol/fuzz"]
@@ -27,6 +28,7 @@ rusty-agent-sandbox = { path = "crates/sandbox" }
 rusty-agent-sandbox-docker = { path = "crates/sandbox-docker" }
 rusty-agent-protocol = { path = "crates/protocol" }
 rusty-agent-testkit = { path = "crates/testkit" }
+rusty-agent-eval = { path = "crates/eval" }
 
 async-trait = "0.1"
 proptest = "1"

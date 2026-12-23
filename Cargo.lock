@@ -300,6 +300,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-agent-eval"
+version = "0.1.0"
+dependencies = [
+ "rusty-agent-core",
+ "rusty-agent-testkit",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rusty-agent-models"
 version = "0.1.0"
 dependencies = [
