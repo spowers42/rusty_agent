@@ -9,11 +9,16 @@ repository.workspace = true
 
 [dependencies]
 rusty-agent-models.workspace = true
+rusty-agent-protocol.workspace = true
 rusty-agent-sandbox.workspace = true
 rusty-agent-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+rusty-agent-testkit.workspace = true
 tokio.workspace = true
 
 [lints]
