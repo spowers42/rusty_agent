@@ -6,11 +6,20 @@
 //! mode) are importable functions. There is no structured tool-calling mode
 //! and no fallback to one.
 //!
-//! The agent loop itself lands in a follow-up; this crate fixes the shared
-//! vocabulary first.
+//! [`Agent::run`] is the loop: build the prompt, call the model, extract
+//! exactly one code block ([`extract_code`]), run it in the guest over the
+//! wire protocol, and feed what it printed back as the next observation,
+//! until the code calls `final_answer(...)` or the step budget runs out.
+
+mod agent;
+mod extract;
 
 use rusty_agent_sandbox::ResourceLimits;
 use thiserror::Error;
+
+pub use agent::{Agent, RunOutcome, SYSTEM_PROMPT, Step, StopReason};
+pub use extract::{ExtractError, extract_code};
+pub use rusty_agent_protocol as protocol;
 
 pub use rusty_agent_models as models;
 pub use rusty_agent_sandbox as sandbox;
@@ -19,9 +28,11 @@ pub use rusty_agent_tools as tools;
 /// Settings for one agent run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
-    /// Most think/act steps before the run is stopped.
+    /// Most think/act steps before the run is stopped. Replies without a
+    /// usable code block count as steps.
     pub max_steps: u32,
-    /// Limits for every sandboxed execution in the run.
+    /// Limits for every sandboxed execution in the run. `wall_time` is the
+    /// timeout of each `exec`.
     pub execution_limits: ResourceLimits,
 }
 
@@ -47,9 +58,27 @@ pub enum AgentError {
     /// The sandbox failed (not the workload inside it).
     #[error(transparent)]
     Sandbox(#[from] rusty_agent_sandbox::SandboxError),
-    /// The run hit `max_steps` without a final answer.
-    #[error("agent stopped after {0} steps without a final answer")]
-    MaxStepsReached(u32),
+    /// The guest broke the wire protocol; the session is closed.
+    #[error("guest protocol violation: {0}")]
+    Protocol(#[from] rusty_agent_protocol::Violation),
+    /// The host side misused the session. This is a bug in the loop.
+    #[error("host protocol misuse: {0}")]
+    Usage(#[from] rusty_agent_protocol::UsageError),
+    /// The channel to the guest failed.
+    #[error(transparent)]
+    Transport(#[from] rusty_agent_protocol::TransportError),
+    /// The guest closed the channel mid-run.
+    #[error("guest closed the session unexpectedly")]
+    GuestClosed,
+    /// The guest sent a valid message the loop did not expect here.
+    #[error("unexpected guest event: {0}")]
+    UnexpectedEvent(String),
+    /// The configuration cannot be run.
+    #[error("invalid agent configuration: {0}")]
+    InvalidConfig(&'static str),
+    /// The protocol limits cannot be enforced.
+    #[error(transparent)]
+    Limits(#[from] rusty_agent_protocol::InvalidLimits),
 }
 
 #[cfg(test)]
