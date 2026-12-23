@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 40e708cb332ef42b87640286be2f681fa98d31fa00daed8e80a9188b5ed79d48 # shrinks to msgs = [ExecDone { exec_id: ExecId(0), status: Ok, final_answer: Some(Null), error: None }], cuts = []
