@@ -336,6 +336,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-agent-testkit"
+version = "0.1.0"
+dependencies = [
+ "rusty-agent-models",
+ "rusty-agent-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "rusty-agent-tools"
 version = "0.1.0"
 dependencies = [
