@@ -71,6 +71,8 @@ mod tests {
 
     use super::*;
 
+    const NO_FAILURES: Vec<String> = Vec::new();
+
     fn run(answer: Option<Value>, statuses: &[ExecStatus]) -> RunOutcome {
         RunOutcome {
             stop: if answer.is_some() {
@@ -99,12 +101,12 @@ mod tests {
             Check::MaxSteps(2),
             Check::NoExecErrors,
         ];
-        assert!(
+        assert_eq!(
             score(
                 &checks,
                 &run(Some(json!(42)), &[ExecStatus::Ok, ExecStatus::Ok])
-            )
-            .is_empty()
+            ),
+            NO_FAILURES
         );
     }
 
@@ -127,13 +129,13 @@ mod tests {
     fn contains_needs_a_string() {
         let checks = [Check::AnswerContains("4".into())];
         assert_eq!(score(&checks, &run(Some(json!(42)), &[])).len(), 1);
-        assert!(score(&checks, &run(Some(json!("42")), &[])).is_empty());
+        assert_eq!(score(&checks, &run(Some(json!("42")), &[])), NO_FAILURES);
     }
 
     #[test]
     fn null_answer_is_an_answer() {
         let checks = [Check::AnswerEquals(Value::Null)];
-        assert!(score(&checks, &run(Some(Value::Null), &[])).is_empty());
+        assert_eq!(score(&checks, &run(Some(Value::Null), &[])), NO_FAILURES);
         assert_eq!(score(&checks, &run(None, &[])).len(), 1);
     }
 }
