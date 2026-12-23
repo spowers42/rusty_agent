@@ -1,0 +1,3 @@
+{"id": "answer-directly", "task": "What is 6 * 7?", "checks": [{"answer_equals": 42}, {"stopped": "final_answer"}, {"max_steps": 1}, "no_exec_errors"]}
+{"id": "recover-from-error", "task": "What is 6 * 7? Store it in a variable first.", "checks": [{"answer_equals": 42}, {"max_steps": 2}]}
+{"id": "recover-from-missing-code", "task": "Say hello.", "checks": [{"answer_contains": "hello"}, {"max_steps": 2}, "no_exec_errors"]}

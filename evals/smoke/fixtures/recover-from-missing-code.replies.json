@@ -1,0 +1,4 @@
+[
+  "Hello! (no code block, so this costs a step)",
+  "```python\nfinal_answer('hello, world')\n```"
+]
