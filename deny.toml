@@ -1,0 +1,49 @@
+# cargo-deny: supply-chain checks run in CI (`cargo deny check`).
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisory database, the same one cargo-audit uses. Every
+# vulnerability, unmaintained or yanked crate fails the build unless it is
+# listed in `ignore` with a reason.
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licenses compatible with shipping under MIT OR Apache-2.0.
+# Add to this list deliberately, in a PR that says which crate needs it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# The list is a policy, not an inventory: keep allowances that no current
+# dependency uses yet.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Workspace crates that are never published (testkit, fuzz) need no license
+# check beyond the workspace's own.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies inside the workspace are fine.
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io. A git or alternative-registry dependency must be added
+# here on purpose.
+unknown-registry = "deny"
+unknown-git = "deny"
